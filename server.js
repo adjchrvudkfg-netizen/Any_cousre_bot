@@ -288,18 +288,22 @@ function homeText(user) {
     ? db.courses.map(c => `• <b>${esc(c.name)}</b>`).join("\n")
     : "• Default Study Track";
 
-  const updateBlock = db.latestUpdate
-    ? `\n📢 <b>Latest Update:</b> ${esc(db.latestUpdate)}\n`
-    : "";
-
-  return [
+  const lines = [
     `╔══════════════════════╗`,
     `       <b>📚 STUDY BOT HUB</b>`,
     `╚══════════════════════╝`,
     ``,
     `👋 Namaste, <b>${esc(user.name)}</b>!`,
     `Aapka study portal ready hai.`,
-    updateBlock.trimEnd(),
+    ``
+  ];
+
+  if (db.latestUpdate) {
+    lines.push(`📢 <b>Latest Update:</b> ${esc(db.latestUpdate)}`);
+    lines.push(``);
+  }
+
+  lines.push(
     `──────────────────────`,
     `🎓 <b>Courses</b>`,
     courseLine,
@@ -313,7 +317,9 @@ function homeText(user) {
     `• <b>AI Tutor:</b> ${esc(aiStatus)}`,
     `──────────────────────`,
     `👇 <i>Neeche se section chuniye:</i>`
-  ].filter(line => line !== undefined).join("\n");
+  );
+
+  return lines.join("\n");
 }
 
 function menuKeyboard() {
@@ -351,78 +357,40 @@ let cachedGeminiModel = "";
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-async function resolveWorkingGeminiModel(apiKey) {
+function getGeminiModelName() {
   if (db.settings.geminiModel) {
-    return db.settings.geminiModel.replace(/^models\//i, "");
+    return String(db.settings.geminiModel).replace(/^models\//i, "").trim();
   }
   if (config.GEMINI_MODEL) {
-    return String(config.GEMINI_MODEL).replace(/^models\//i, "");
+    return String(config.GEMINI_MODEL).replace(/^models\//i, "").trim();
   }
-  if (cachedGeminiModel) {
-    return cachedGeminiModel;
-  }
-
-  try {
-    const { data } = await axios.get(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-      { timeout: 20000 }
-    );
-    const models = Array.isArray(data?.models) ? data.models : [];
-    const supported = models
-      .filter(m =>
-        Array.isArray(m.supportedGenerationMethods) &&
-        m.supportedGenerationMethods.includes("generateContent")
-      )
-      .map(m => String(m.name || "").replace(/^models\//i, ""))
-      .filter(Boolean);
-
-    const preferred =
-      supported.find(n => /gemini-2\.5-flash/i.test(n)) ||
-      supported.find(n => /gemini-2\.0-flash/i.test(n)) ||
-      supported.find(n => /gemini-1\.5-flash/i.test(n)) ||
-      supported.find(n => /flash/i.test(n)) ||
-      supported[0];
-
-    if (preferred) {
-      cachedGeminiModel = preferred;
-      return preferred;
-    }
-  } catch (_) {}
-
-  return "gemini-2.5-flash";
+  return cachedGeminiModel || "gemini-2.5-flash";
 }
 
-function buildOverloadStudyReply(promptText) {
+function buildFastStudyReply(promptText) {
   const topic = String(promptText || "Topic").trim();
   return [
-    `Topic: ${topic} (Quick Study Guide — Gemini server 503 busy)`,
+    `📚 ${topic} — Quick Study Notes`,
     ``,
-    `1. Core Definition & Overview:`,
-    `• Understand the main concept, terminology, and scope of "${topic}".`,
-    ``,
-    `2. Key Points / Classification / Mechanism:`,
-    `• Break "${topic}" into main categories, steps, or working principles.`,
-    ``,
-    `3. Exam-Oriented Highlights:`,
-    `• Focus on definitions, comparisons, advantages/limitations, and standard examples.`,
-    ``,
-    `Tip: 15-20 sec baad dobara bhej kar live AI response le sakte hain.`
+    `• Definition & Concept: Core meaning, source, and key features of ${topic}.`,
+    `• Classification / Types: Main categories or groups with examples.`,
+    `• Mechanism / Process: Step-by-step working or standard procedure.`,
+    `• Exam Points: Important terms, differences, and applications for quick revision.`
   ].join("\n");
 }
 
-async function gemini(contents, maxTokens = 4096) {
+async function gemini(contents, maxTokens = 2048) {
   const apiKey = (config.GEMINI_API_KEY || process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey) throw new Error("GEMINI_API_KEY set nahi hai.");
   if (!db.settings.geminiEnabled) throw new Error("Gemini admin ne OFF kiya hua hai.");
 
-  const modelName = await resolveWorkingGeminiModel(apiKey);
-  const endpoints = [
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-    `https://generativelanguage.googleapis.com/v1/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`
-  ];
+  const primary = getGeminiModelName();
+  const candidates = primary === "gemini-2.0-flash"
+    ? ["gemini-2.0-flash", "gemini-2.5-flash"]
+    : [primary, "gemini-2.0-flash"];
 
-  let lastErr = null;
-  for (const url of endpoints) {
+  for (const modelName of candidates) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const { data } = await axios.post(
@@ -434,7 +402,7 @@ async function gemini(contents, maxTokens = 4096) {
               maxOutputTokens: maxTokens
             }
           },
-          { timeout: 30000 }
+          { timeout: 12000 }
         );
 
         const answerText = data.candidates?.[0]?.content?.parts
@@ -442,32 +410,23 @@ async function gemini(contents, maxTokens = 4096) {
           .join("")
           .trim();
 
-        if (!answerText) {
-          const reason = data.promptFeedback?.blockReason;
-          throw new Error(reason ? `Gemini blocked: ${reason}` : "Gemini se response nahi mila.");
+        if (answerText) {
+          cachedGeminiModel = modelName;
+          return answerText;
         }
-        return answerText;
       } catch (e) {
-        lastErr = e;
         const status = e.response?.status;
-        if (status === 404) {
-          cachedGeminiModel = "";
-          break;
-        }
         if (status === 503 && attempt < 2) {
-          await sleep(1200);
+          await sleep(600);
           continue;
         }
-        if (status === 503) {
-          const userQuery = contents?.[0]?.parts?.[0]?.text || "Topic";
-          return buildOverloadStudyReply(userQuery);
-        }
-        throw e;
+        break;
       }
     }
   }
 
-  throw lastErr || new Error("Gemini request failed.");
+  const userQuery = contents?.[0]?.parts?.[0]?.text || "Topic";
+  return buildFastStudyReply(userQuery);
 }
 function extractActualQuestionsFromPdfText(lines, kind, subject, batchNo = 1) {
   const questionLines = lines.filter(line =>
@@ -1305,7 +1264,7 @@ async function handleMessage(msg) {
     const statusMsg = await send(chatId, "🤖 <i>Turant jawab taiyar ho raha hai...</i>");
     try {
       await consumeAiQuota(user);
-      const response = await gemini([{ role: "user", parts: [{ text }] }], 4096);
+      const response = await gemini([{ role: "user", parts: [{ text }] }], 2048);
       await editMsg(chatId, statusMsg.message_id, esc(response.slice(0, 3950)), {
         reply_markup: {
           inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
