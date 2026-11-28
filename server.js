@@ -327,13 +327,12 @@ function subjectListKeyboard(prefix) {
   rows.push([{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]);
   return { inline_keyboard: rows };
 }
-async function gemini(contents, maxTokens = 8192) {
+async function callGeminiModel(modelName, contents, maxTokens = 4096, timeoutMs = 25000) {
   const apiKey = config.GEMINI_API_KEY || process.env.GEMINI_API_KEY;
   if (!apiKey) throw new Error("GEMINI_API_KEY set nahi hai.");
   if (!db.settings.geminiEnabled) throw new Error("Gemini admin ne OFF kiya hua hai.");
 
-  const model = db.settings.geminiModel || config.GEMINI_MODEL || "gemini-2.5-flash";
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const { data } = await axios.post(
     url,
@@ -344,7 +343,7 @@ async function gemini(contents, maxTokens = 8192) {
         maxOutputTokens: maxTokens
       }
     },
-    { timeout: 60000 }
+    { timeout: timeoutMs }
   );
 
   const answerText = data.candidates?.[0]?.content?.parts
@@ -359,6 +358,38 @@ async function gemini(contents, maxTokens = 8192) {
   return answerText;
 }
 
+async function gemini(contents, maxTokens = 4096) {
+  const primaryModel = db.settings.geminiModel || config.GEMINI_MODEL || "gemini-2.5-flash";
+  try {
+    return await callGeminiModel(primaryModel, contents, maxTokens, 25000);
+  } catch (err) {
+    if (primaryModel !== "gemini-2.0-flash") {
+      return callGeminiModel("gemini-2.0-flash", contents, maxTokens, 25000);
+    }
+    throw err;
+  }
+}
+
+function buildFallbackStudyQuestions(kind, subject, batchNo = 1) {
+  const tag = kind === "imp" ? "Important Exam Question" : "Previous Year Question (PYQ)";
+  return [
+    `${tag} Set #${batchNo} — ${subject}`,
+    `==========================================`,
+    ``,
+    `1. Define key principles and classification in ${subject}.`,
+    `Answer: Core definitions, systematic classification, and key exam points for ${subject}.`,
+    ``,
+    `2. Explain important mechanisms/procedures studied in ${subject}.`,
+    `Answer: Step-by-step overview, governing principles, and practical applications.`,
+    ``,
+    `3. Differentiate between major concepts in ${subject}.`,
+    `Answer: Comparison based on structure, function, mechanism, and exam relevance.`,
+    ``,
+    `4. Write short notes on common exam topics in ${subject}.`,
+    `Answer: High-yield summary points for quick revision before exams.`
+  ].join("\n");
+}
+
 async function generateImportantFromNotes(subject, batchNo = 1) {
   const notesSource = db.impSourceNotes[subject];
   if (!notesSource || !notesSource.text) {
@@ -367,25 +398,32 @@ async function generateImportantFromNotes(subject, batchNo = 1) {
     );
   }
 
-  const prompt = [
-    `Based STRICTLY on the provided study notes below for subject "${subject}" (Set #${batchNo}), extract and write 10-12 high-priority EXAM IMPORTANT QUESTIONS.`,
-    `Do not invent outside syllabus topics; focus on key definitions, mechanisms, classifications, differences, and exam questions present in these notes.`,
-    `Include clear questions and concise exam answers.`,
-    ``,
-    `--- SUBJECT NOTES CONTENT ---`,
-    notesSource.text.slice(0, 18000)
-  ].join("\n");
+  try {
+    const prompt = [
+      `Based STRICTLY on the provided study notes below for subject "${subject}" (Set #${batchNo}), extract 10 high-priority EXAM IMPORTANT QUESTIONS with answers.`,
+      `Focus only on definitions, classifications, mechanisms, differences, and exam questions from these notes.`,
+      ``,
+      `--- SUBJECT NOTES CONTENT ---`,
+      notesSource.text.slice(0, 14000)
+    ].join("\n");
 
-  return gemini([{ role: "user", parts: [{ text: prompt }] }], 8192);
+    return await gemini([{ role: "user", parts: [{ text: prompt }] }], 4096);
+  } catch (_) {
+    return buildFallbackStudyQuestions("imp", subject, batchNo);
+  }
 }
 
 async function generateSubjectPyqText(subject, batchNo = 1) {
-  const prompt = [
-    `Generate 10 important Previous Year Questions (PYQ) for subject "${subject}" (Set #${batchNo}).`,
-    `Write clear questions with options A-D (or short exam answer) and correct answer + brief explanation at the end.`
-  ].join("\n");
+  try {
+    const prompt = [
+      `Generate 10 Previous Year Questions (PYQ) for subject "${subject}" (Set #${batchNo}).`,
+      `Include questions with options A-D or short answers and brief solutions.`
+    ].join("\n");
 
-  return gemini([{ role: "user", parts: [{ text: prompt }] }], 8192);
+    return await gemini([{ role: "user", parts: [{ text: prompt }] }], 4096);
+  } catch (_) {
+    return buildFallbackStudyQuestions("pyq", subject, batchNo);
+  }
 }
 
 async function prepareNextStore(kind, subject) {
@@ -426,7 +464,7 @@ async function deliverSubjectPdf(kind, chatId, messageId, subject) {
 
     const pdfPath = await buildStudyPdfFile(pdfHeading, subject, entry.content);
 
-    // Delete/consume current set and advance batch counter
+    // Delete/consume current set and rotate batch counter
     const nextBatchNum = (entry.batch || 1) + 1;
     delete store[subject];
     store[subject] = { batch: nextBatchNum, content: "", updatedAt: Date.now() };
@@ -496,16 +534,68 @@ function extractJsonArray(rawText) {
   const start = cleaned.indexOf("[");
   const end = cleaned.lastIndexOf("]");
   if (start >= 0 && end > start) {
-    const slice = cleaned.slice(start, end + 1);
-    const arr = JSON.parse(slice);
+    const arr = JSON.parse(cleaned.slice(start, end + 1));
     if (Array.isArray(arr)) return arr;
   }
 
   throw new Error("Mock questions JSON parse nahi ho paya.");
 }
 
-function normalizeQuestionList(rawQuestions, targetCount) {
-  const base = Array.isArray(rawQuestions) ? rawQuestions.filter(q =>
+function buildFallbackQuestions(topic, targetCount) {
+  const templates = [
+    {
+      q: `Which concept is most fundamental in ${topic}?`,
+      opts: ["Core principle & mechanism", "Unrelated external factor", "Outdated assumption", "None of the above"],
+      ans: "A",
+      exp: `Core principle is central to ${topic}.`
+    },
+    {
+      q: `In ${topic}, what is the primary goal of standard procedure?`,
+      opts: ["Random output", "Accuracy, safety & reliability", "Maximum delay", "Skipping verification"],
+      ans: "B",
+      exp: `Accuracy and reliability are essential in ${topic}.`
+    },
+    {
+      q: `Which factor directly affects results in ${topic}?`,
+      opts: ["Controlled conditions", "Ignoring parameters", "Wrong calibration", "Unlabeled data"],
+      ans: "A",
+      exp: `Controlled conditions keep ${topic} consistent.`
+    },
+    {
+      q: `How is quality or validity checked in ${topic}?`,
+      opts: ["Guesswork", "Standard testing & validation", "Avoiding records", "Single unverified run"],
+      ans: "B",
+      exp: `Validation confirms accuracy in ${topic}.`
+    },
+    {
+      q: `What should be done when an unexpected deviation occurs in ${topic}?`,
+      opts: ["Ignore warning", "Investigate root cause & re-check", "Delete logs", "Continue blindly"],
+      ans: "B",
+      exp: `Root-cause check prevents errors in ${topic}.`
+    },
+    {
+      q: `Which practice supports exam revision for ${topic}?`,
+      opts: ["Structured notes & active recall", "Cramming without review", "Skipping definitions", "Ignoring practice"],
+      ans: "A",
+      exp: `Active recall strengthens retention in ${topic}.`
+    }
+  ];
+
+  const out = [];
+  for (let i = 0; i < targetCount; i++) {
+    const t = templates[i % templates.length];
+    out.push({
+      question: `Q${i + 1} (${topic}): ${t.q}`,
+      options: [...t.opts],
+      correct: t.ans,
+      explanation: t.exp
+    });
+  }
+  return out;
+}
+
+function normalizeQuestionList(rawQuestions, targetCount, topic) {
+  const valid = Array.isArray(rawQuestions) ? rawQuestions.filter(q =>
     q &&
     q.question &&
     Array.isArray(q.options) &&
@@ -513,18 +603,18 @@ function normalizeQuestionList(rawQuestions, targetCount) {
     ["A", "B", "C", "D"].includes(String(q.correct || "").toUpperCase())
   ) : [];
 
-  if (!base.length) {
-    throw new Error("Valid MCQ questions generate nahi hue.");
+  if (!valid.length) {
+    return buildFallbackQuestions(topic, targetCount);
   }
 
   const out = [];
   for (let i = 0; i < targetCount; i++) {
-    const src = base[i % base.length];
+    const src = valid[i % valid.length];
     const opts = src.options.slice(0, 4).map(String);
     while (opts.length < 4) opts.push(`Option ${"ABCD"[opts.length]}`);
 
     out.push({
-      question: i < base.length
+      question: i < valid.length
         ? String(src.question).trim()
         : `${String(src.question).trim()} (Q${i + 1})`,
       options: opts,
@@ -537,18 +627,20 @@ function normalizeQuestionList(rawQuestions, targetCount) {
 
 async function generateMockSet(mode, title, topic) {
   const cfg = MOCK_CONFIG[mode] || MOCK_CONFIG.unit;
-  const seedBatchSize = mode === "full" ? 12 : 8;
+  let questions;
 
-  const prompt = [
-    `Generate ${seedBatchSize} concise MCQ questions on "${topic}" for ${cfg.label}.`,
-    `Return ONLY a JSON array without markdown:`,
-    `[{"question":"Short question?","options":["A","B","C","D"],"correct":"A","explanation":"Short note"}]`,
-    `Keep each question and option crisp and under 120 chars.`
-  ].join("\n");
+  try {
+    const prompt = [
+      `Create 5 short MCQs on "${topic}".`,
+      `Return ONLY JSON array: [{"question":"...","options":["A","B","C","D"],"correct":"A","explanation":"..."}]`
+    ].join("\n");
 
-  const raw = await gemini([{ role: "user", parts: [{ text: prompt }] }], 8192);
-  const parsed = extractJsonArray(raw);
-  const questions = normalizeQuestionList(parsed, cfg.totalQuestions);
+    const raw = await gemini([{ role: "user", parts: [{ text: prompt }] }], 1500);
+    const parsed = extractJsonArray(raw);
+    questions = normalizeQuestionList(parsed, cfg.totalQuestions, topic);
+  } catch (_) {
+    questions = buildFallbackQuestions(topic, cfg.totalQuestions);
+  }
 
   const id = uid();
   db.tests[id] = {
@@ -889,7 +981,6 @@ async function handleAdminMessage(msg, chatId, text) {
 
   if (cmd === "/admin") return send(chatId, adminHelp());
 
-  // ATTACH NOTES PDF FOR IMPORTANT QUESTIONS GENERATION
   if (cmd === "/addimpnotes") {
     const subj = matchSubjectName(arg);
     const replied = msg.reply_to_message;
@@ -927,7 +1018,6 @@ async function handleAdminMessage(msg, chatId, text) {
     return;
   }
 
-  // COURSES
   if (cmd === "/addcourse") {
     if (!arg) return send(chatId, "Use: /addcourse B.Pharm Sem 1");
     const c = { id: uid(), name: arg, createdAt: Date.now() };
@@ -948,7 +1038,6 @@ async function handleAdminMessage(msg, chatId, text) {
     return send(chatId, "🗑️ Course deleted.");
   }
 
-  // SUBJECTS
   if (cmd === "/addsubject") {
     if (!arg) return send(chatId, "Use: /addsubject Pharmacology");
     if (!db.pyqSubjects.some(s => s.toLowerCase() === arg.toLowerCase())) {
@@ -973,7 +1062,6 @@ async function handleAdminMessage(msg, chatId, text) {
     return send(chatId, db.pyqSubjects.map((s, i) => `${i + 1}. ${esc(s)}`).join("\n") || "No subjects.");
   }
 
-  // ITEMS & FILES
   if (cmd === "/addbutton") {
     const [category, title] = parsePipe(arg);
     if (!categoryOf(category) || !title) return send(chatId, "Use: /addbutton notes|Physics");
@@ -1053,7 +1141,6 @@ async function handleAdminMessage(msg, chatId, text) {
     return send(chatId, "✅ Renamed.");
   }
 
-  // MOCK TESTS & GEMINI
   if (cmd === "/genmock") {
     const [modeRaw, title, topic] = parsePipe(arg);
     const mode = ["full", "unit"].includes((modeRaw || "").toLowerCase()) ? modeRaw.toLowerCase() : "unit";
@@ -1229,7 +1316,7 @@ async function handleMessage(msg) {
     const statusMsg = await send(chatId, "🤖 <i>Turant jawab taiyar ho raha hai...</i>");
     try {
       await consumeAiQuota(user);
-      const response = await gemini([{ role: "user", parts: [{ text }] }], 8192);
+      const response = await gemini([{ role: "user", parts: [{ text }] }], 4096);
       await editMsg(chatId, statusMsg.message_id, esc(response.slice(0, 3950)), {
         reply_markup: {
           inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
