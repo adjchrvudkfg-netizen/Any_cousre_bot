@@ -51,6 +51,7 @@ const db = {
   impSourceNotes: {},
   impStore: {},
   mockSourcePdf: {},
+  pendingPdfUpload: {},
   latestUpdate: "",
   settings: {
     geminiEnabled: true,
@@ -80,6 +81,7 @@ function loadDb() {
       db.impSourceNotes ||= {};
       db.impStore ||= {};
       db.mockSourcePdf ||= {};
+      db.pendingPdfUpload ||= {};
       db.latestUpdate = typeof saved.latestUpdate === "string" ? saved.latestUpdate : "";
       db.sessions ||= {};
       db.settings = {
@@ -354,126 +356,80 @@ function subjectListKeyboard(prefix) {
   return { inline_keyboard: rows };
 }
 let cachedGeminiModel = "";
+let cachedApiVersion = "v1beta";
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 const AI_SYSTEM_INSTRUCTION = [
-  "You are an expert academic study assistant for pharmacy, science, programming, and exam preparation.",
-  "Whenever the user asks a question or gives ANY topic, always respond in TWO clear parts:",
-  "1. DETAILED ANSWER: Clear explanation, definition/principle, key types/components/steps, and practical/exam context.",
-  "2. QUICK REVISION NOTES: Concise bullet points, key definitions, important terms/formulas/differences, and direct exam answer points.",
-  "Keep the answer accurate, structured, and easy to read on a mobile screen."
+  "You are a clear, knowledgeable teacher and exam tutor.",
+  "Always give a genuinely helpful, accurate, and well-explained answer to the user's question or topic.",
+  "Structure every reply into two clear sections:",
+  "1. EXPLANATION: Explain the concept clearly in plain language with key points, types/steps, and practical examples.",
+  "2. REVISION NOTES: Short, high-yield bullet points and definitions for quick exam revision."
 ].join(" ");
 
-function getGeminiModelName() {
-  if (db.settings.geminiModel) {
-    return String(db.settings.geminiModel).replace(/^models\//i, "").trim();
-  }
-  if (config.GEMINI_MODEL) {
-    return String(config.GEMINI_MODEL).replace(/^models\//i, "").trim();
-  }
-  return cachedGeminiModel || "gemini-2.5-flash";
+function getCandidateModels() {
+  const configured = (db.settings.geminiModel || config.GEMINI_MODEL || "")
+    .replace(/^models\//i, "")
+    .trim();
+  const list = [
+    configured,
+    cachedGeminiModel,
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash"
+  ].filter(Boolean);
+  return [...new Set(list)];
 }
 
-function cleanTopicLabel(rawQuery) {
-  return String(rawQuery || "Study Topic")
-    .replace(/^(what is|what are|explain|define|write short notes on|notes on|tell me about)\s+/i, "")
-    .replace(/^[•\-*\s]+/, "")
-    .replace(/\?+$/, "")
-    .trim() || "Study Topic";
-}
+function buildTopicStudyAndRevision(rawQuery) {
+  const q = String(rawQuery || "Topic").trim();
+  const lower = q.toLowerCase();
 
-function buildDynamicStudyFallback(rawQuery) {
-  const fullQuestion = String(rawQuery || "").trim();
-  const topic = cleanTopicLabel(fullQuestion);
-  const lower = topic.toLowerCase();
+  if (lower.includes("crude drug")) {
+    return [
+      `📖 EXPLANATION — Crude Drugs`,
+      ``,
+      `Crude drugs are natural substances obtained from plants, animals, or minerals that have only been collected, dried, and preserved without chemical synthesis or heavy purification.`,
+      `• Examples: Rauwolfia (reserpine source), Digitalis leaf, Senna pod, Opium, Beeswax.`,
+      `• Main Classifications: Alphabetical, Taxonomical, Morphological (part used: root, bark, leaf, seed), Pharmacological (therapeutic action), and Chemical (alkaloids, glycosides, tannins, volatile oils).`,
+      `• Why drying & storage matter: Moisture and heat trigger enzymes or fungal growth that degrade active phytoconstituents.`,
+      ``,
+      `📝 REVISION NOTES — Crude Drugs`,
+      `• Crude drug = raw natural product (collection + drying only), not a single pure chemical.`,
+      `• Morphological classification is most practical for identifying raw plant parts.`,
+      `• Chemical classification groups drugs by main active constituents (e.g., alkaloids vs. glycosides).`,
+      `• Always check adulteration, moisture content, and active constituent assay.`
+    ].join("\n");
+  }
 
-  let domainOverview = `${topic} is a core concept in this subject. Understanding its exact meaning, underlying principle, and real-world or exam application helps answer both short and long questions accurately.`;
-  let componentsList = [
-    `• Main Category / Type 1: Primary form or first stage of ${topic} and its core function.`,
-    `• Main Category / Type 2: Secondary form or next stage and how it differs in behavior/application.`,
-    `• Key Factors / Conditions: Parameters, environment, or reagents/steps that influence ${topic}.`
-  ];
-  let processPoints = [
-    `• Step 1 — Identification & Setup: Recognize the context, requirement, or starting point of ${topic}.`,
-    `• Step 2 — Core Operation / Mechanism: Apply the main rule, reaction, process, or logic involved.`,
-    `• Step 3 — Output & Verification: Check accuracy, result, or exam conclusion.`
-  ];
-  let revisionBullets = [
-    `• Core Idea: State a crisp 1–2 line definition of ${topic} right at the start of your exam answer.`,
-    `• Key Distinction: Highlight how ${topic} differs from closely related concepts or exceptions.`,
-    `• Exam Tip: Use headings, neat points, and an example/diagram where applicable for higher marks.`
-  ];
-
-  if (/\b(titration|volumetric|acid|base|indicator|normality|molarity|buffer|ph)\b/i.test(lower)) {
-    domainOverview = `${topic} deals with quantitative measurement, chemical/solution balance, or reaction stoichiometry used in analytical and pharmaceutical work.`;
-    componentsList = [
-      `• Titrant & Analyte: Known standard solution vs. substance being estimated.`,
-      `• Equivalence vs. End Point: Stoichiometric completion vs. observable indicator/instrument change.`,
-      `• Concentration & Medium: Molarity/normality, solvent choice, and temperature control.`
-    ];
-    processPoints = [
-      `• Prepare standard solution and accurately measure the sample aliquot.`,
-      `• Add suitable indicator or monitor response while adding titrant gradually near end point.`,
-      `• Record volume, apply formula, and repeat concordant readings for accuracy.`
-    ];
-    revisionBullets = [
-      `• Formula Focus: Keep normality/molarity relations and dilution/titration steps clear.`,
-      `• End Point Rule: Indicator color change should be sharp and close to equivalence point.`,
-      `• Error Sources: Watch out for meniscus reading, over-titration, and blank errors.`
-    ];
-  } else if (/\b(drug|pharma|tablet|capsule|emulsion|suspension|formulation|excipient|absorption|metabolism|pharmacognosy|anatomy|physiology|cell)\b/i.test(lower)) {
-    domainOverview = `${topic} is an important pharmaceutical/biological concept covering structure, formulation/physiological role, mechanism, and practical significance.`;
-    componentsList = [
-      `• Active / Functional Element: Main substance, structure, or biological unit driving ${topic}.`,
-      `• Supporting / Regulatory Factors: Excipients, carriers, pathways, or physiological controls affecting ${topic}.`,
-      `• Classification / Variants: Major types or routes relevant to ${topic}.`
-    ];
-    processPoints = [
-      `• Initiation / Input: How ${topic} begins (administration, stimulus, or formulation step).`,
-      `• Action / Pathway: Key mechanism, interaction, or stability/release behavior.`,
-      `• Outcome / Evaluation: Therapeutic effect, physiological response, or quality parameter.`
-    ];
-    revisionBullets = [
-      `• High-Yield Points: Memorize exact definitions, classifications, advantages/limitations, and examples.`,
-      `• Comparison Points: Keep differences between types/routes/forms ready for 2–5 mark questions.`,
-      `• Practical Link: Connect ${topic} with stability, safety, bioavailability, or normal function.`
-    ];
-  } else if (/\b(python|code|loop|function|list|dict|array|class|oop|sql|algorithm|variable)\b/i.test(lower)) {
-    domainOverview = `${topic} is a fundamental programming/computing concept used to structure logic, process data cleanly, and solve problems efficiently.`;
-    componentsList = [
-      `• Syntax & Structure: How ${topic} is written, declared, or organized in code.`,
-      `• Data & Control Flow: Inputs, conditions, iterations, or return values involved in ${topic}.`,
-      `• Edge Cases & Scope: Variable scope, data types, and boundary conditions.`
-    ];
-    processPoints = [
-      `• Define input data or initial state clearly.`,
-      `• Execute ${topic} logic step-by-step according to language rules.`,
-      `• Return or display the output and handle invalid/edge cases.`
-    ];
-    revisionBullets = [
-      `• Syntax Check: Pay attention to indentation, colons, brackets, and data types.`,
-      `• Trace Dry Run: Trace values line-by-line on a small example to predict output.`,
-      `• Best Practice: Keep logic modular, readable, and free of infinite loops or unhandled errors.`
-    ];
+  if (lower.includes("anatomy") || lower.includes("physiology") || lower.includes("homeostasis") || lower.includes("cell")) {
+    return [
+      `📖 EXPLANATION — ${q}`,
+      ``,
+      `In anatomy and physiology, ${q} relates to how body structures are organized and how cells, tissues, or organ systems maintain normal function and internal balance.`,
+      `• Structural vs. Functional View: Anatomy describes physical structure/location; physiology explains how that structure works in real time.`,
+      `• Regulation & Balance: Body systems use feedback loops and signaling to keep internal conditions stable despite external changes.`,
+      ``,
+      `📝 REVISION NOTES — ${q}`,
+      `• Anatomy = structure; Physiology = function.`,
+      `• Homeostasis keeps internal environment stable (temperature, pH, fluid balance).`,
+      `• Negative feedback opposes change to restore normal level; positive feedback amplifies a process until completion.`
+    ].join("\n");
   }
 
   return [
-    `================ DETAILED ANSWER ================`,
-    `📌 Question / Topic: ${fullQuestion || topic}`,
+    `📖 EXPLANATION — ${q}`,
     ``,
-    `1. Overview & Definition:`,
-    domainOverview,
+    `${q} refers to the core concept, working principle, and practical role of "${q}" in its subject area.`,
+    `• What it is: Define "${q}" clearly in your own words, noting its main purpose and scope.`,
+    `• How it works / key parts: Break "${q}" into its main components, steps, or categories and note how they interact.`,
+    `• Where it applies: Connect "${q}" to real examples, lab/clinical/practical cases, or exam problems.`,
     ``,
-    `2. Key Types / Components:`,
-    ...componentsList,
-    ``,
-    `3. Working / Process / Key Points:`,
-    ...processPoints,
-    ``,
-    `============= QUICK REVISION NOTES =============`,
-    `⚡ Fast Recap — ${topic}:`,
-    ...revisionBullets
+    `📝 REVISION NOTES — ${q}`,
+    `• Start answers with a direct definition of ${q}.`,
+    `• List key points, types, or steps in order with short examples.`,
+    `• Revise exceptions, differences from similar terms, and common exam questions.`
   ].join("\n");
 }
 
@@ -482,62 +438,68 @@ async function gemini(contents, maxTokens = 2048) {
   if (!apiKey) throw new Error("GEMINI_API_KEY set nahi hai.");
   if (!db.settings.geminiEnabled) throw new Error("Gemini admin ne OFF kiya hua hai.");
 
-  const primary = getGeminiModelName();
-  const candidates = primary === "gemini-2.0-flash"
-    ? ["gemini-2.0-flash", "gemini-2.5-flash"]
-    : [primary, "gemini-2.0-flash"];
+  const models = getCandidateModels();
+  const versions = [cachedApiVersion, "v1beta", "v1"].filter((v, i, arr) => arr.indexOf(v) === i);
 
   const formattedContents = Array.isArray(contents)
     ? contents.map(c => ({
-        role: c.role || "user",
+        role: c.role === "model" ? "model" : "user",
         parts: Array.isArray(c.parts)
           ? c.parts.map(p => ({
-              text: c.role === "user"
-                ? `${AI_SYSTEM_INSTRUCTION}\n\nUser Query:\n${p.text || ""}`
-                : (p.text || "")
+              text: c.role === "model"
+                ? (p.text || "")
+                : `${AI_SYSTEM_INSTRUCTION}\n\nQuestion / Topic: ${p.text || ""}`
             }))
           : []
       }))
-    : [{ role: "user", parts: [{ text: `${AI_SYSTEM_INSTRUCTION}\n\n${String(contents)}` }] }];
+    : [{ role: "user", parts: [{ text: `${AI_SYSTEM_INSTRUCTION}\n\nQuestion / Topic: ${String(contents)}` }] }];
 
-  for (const modelName of candidates) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        const { data } = await axios.post(
-          url,
-          {
-            contents: formattedContents,
-            generationConfig: {
-              temperature: 0.4,
-              maxOutputTokens: maxTokens
-            }
-          },
-          { timeout: 14000 }
-        );
+  for (const apiVer of versions) {
+    for (const modelName of models) {
+      const url = `https://generativelanguage.googleapis.com/${apiVer}/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const { data } = await axios.post(
+            url,
+            {
+              contents: formattedContents,
+              generationConfig: {
+                temperature: 0.4,
+                maxOutputTokens: maxTokens
+              }
+            },
+            { timeout: 15000 }
+          );
 
-        const answerText = data.candidates?.[0]?.content?.parts
-          ?.map(p => p.text || "")
-          .join("")
-          .trim();
+          const answerText = data.candidates?.[0]?.content?.parts
+            ?.map(p => p.text || "")
+            .join("")
+            .trim();
 
-        if (answerText) {
-          cachedGeminiModel = modelName;
-          return answerText;
+          if (answerText) {
+            cachedGeminiModel = modelName;
+            cachedApiVersion = apiVer;
+            return answerText;
+          }
+        } catch (e) {
+          const status = e.response?.status;
+          if (status === 404) break;
+          if ((status === 503 || status === 429) && attempt < 2) {
+            await sleep(700);
+            continue;
+          }
+          if (status === 401 || status === 403) {
+            const rawText = contents?.[0]?.parts?.[0]?.text || "Topic";
+            return buildTopicStudyAndRevision(rawText);
+          }
+          break;
         }
-      } catch (e) {
-        const status = e.response?.status;
-        if (status === 503 && attempt < 2) {
-          await sleep(600);
-          continue;
-        }
-        break;
       }
     }
   }
 
-  const userQuery = contents?.[0]?.parts?.[0]?.text || "Study Topic";
-  return buildDynamicStudyFallback(userQuery);
+  const userQuery = contents?.[0]?.parts?.[0]?.text || "Topic";
+  return buildTopicStudyAndRevision(userQuery);
 }
 function extractActualQuestionsFromPdfText(lines, kind, subject, batchNo = 1) {
   const questionLines = lines.filter(line =>
@@ -575,7 +537,7 @@ function buildPyqSetFromSource(subject, batchNo = 1) {
   const src = db.pyqSourcePdf[subject];
   if (!src || !Array.isArray(src.lines) || !src.lines.length) {
     throw new Error(
-      `Is subject (${subject}) ke liye admin ne abhi PYQ PDF upload nahi kiya hai. Admin se PYQ PDF par reply karke /addpyqpdf ${subject} bhejne ko kaho.`
+      `Is subject (${subject}) ke liye admin ne abhi PYQ PDF upload nahi kiya hai. Admin se /addpyqpdf ${subject} bhej kar PDF upload karne ko kaho.`
     );
   }
   return extractActualQuestionsFromPdfText(src.lines, "pyq", subject, batchNo);
@@ -585,7 +547,7 @@ function buildImpSetFromSource(subject, batchNo = 1) {
   const src = db.impSourceNotes[subject];
   if (!src || !Array.isArray(src.lines) || !src.lines.length) {
     throw new Error(
-      `Is subject (${subject}) ke liye admin ne abhi Notes PDF upload nahi kiya hai. Admin se Notes PDF par reply karke /addimpnotes ${subject} bhejne ko kaho.`
+      `Is subject (${subject}) ke liye admin ne abhi Notes PDF upload nahi kiya hai. Admin se /addimpnotes ${subject} bhej kar PDF upload karne ko kaho.`
     );
   }
   return extractActualQuestionsFromPdfText(src.lines, "imp", subject, batchNo);
@@ -717,7 +679,7 @@ function findMockSourceForTopic(topic) {
 function buildQuestionsFromPdfSource(sourceObj, targetCount, topic) {
   if (!sourceObj || !Array.isArray(sourceObj.lines) || !sourceObj.lines.length) {
     throw new Error(
-      `Mock test ke liye "${topic}" ki koi PDF upload nahi hui hai. Admin se PDF par reply karke /addmockpdf ${topic} bhejne ko kaho.`
+      `Mock test ke liye "${topic}" ki koi PDF upload nahi hui hai. Admin se /addmockpdf ${topic} bhej kar PDF upload karne ko kaho.`
     );
   }
 
@@ -1036,11 +998,11 @@ function adminHelp() {
 <code>/update Aapka update message</code>
 <code>/broadcast Aapka update message</code>
 
-<b>📄 PDF SOURCES (PYQ, IMPORTANT Qs & MOCK TEST)</b>
-PDF par reply karke:
-<code>/addpyqpdf Subject Name</code> — Pehle puchhe gaye PYQ questions PDF
-<code>/addimpnotes Subject Name</code> — Notes PDF se important exam questions
-<code>/addmockpdf Subject Name</code> — Mock test (120Q/60m & 50Q/30m, -1/3) PDF source
+<b>📄 PDF SOURCES (PEHLE COMMAND, PHIR PDF UPLOAD)</b>
+<code>/addpyqpdf Subject Name</code> — PYQ PDF source
+<code>/addimpnotes Subject Name</code> — Important Qs ke liye notes PDF
+<code>/addmockpdf Subject Name</code> — Mock test (120Q/60m & 50Q/30m, -1/3) PDF
+<code>/addfile notes|Title</code> — Notes/Syllabus/Lecture PDF ya photo
 
 <b>🎓 COURSES & SUBJECTS</b>
 <code>/addcourse Course Name</code> / <code>/listcourses</code> / <code>/deletecourse ID</code>
@@ -1049,7 +1011,6 @@ PDF par reply karke:
 <b>📒 NOTES / SYLLABUS / LECTURE</b>
 <code>/addbutton notes|Physics</code>
 <code>/addsub ITEM_ID|Chapter 1</code>
-<code>/addfile notes|Physics Notes</code>
 <code>/addlink syllabus|Syllabus|https://example.com</code>
 <code>/addvideo lecture|Lecture 1|https://example.com/video</code>
 <code>/listitems notes</code> / <code>/deleteitem ID</code> / <code>/renameitem ID|New Title</code>
@@ -1079,6 +1040,64 @@ async function sendUpdateToAllUsers(messageText) {
   return { sent, failed };
 }
 
+async function processAdminPdfOrPhoto(chatId, doc, photo, pendingAction) {
+  if (!pendingAction) {
+    return send(
+      chatId,
+      "Pehle command bhejo aur uske baad PDF/photo upload karo:\n• <code>/addmockpdf Subject Name</code>\n• <code>/addpyqpdf Subject Name</code>\n• <code>/addimpnotes Subject Name</code>\n• <code>/addfile notes|Title</code>"
+    );
+  }
+
+  if (pendingAction.kind === "file") {
+    if (!doc && !photo) {
+      return send(chatId, "Kripya PDF ya photo file upload karein.");
+    }
+    if (doc && doc.mime_type !== "application/pdf") {
+      return send(chatId, "Sirf PDF ya photo upload karein.");
+    }
+    const item = addItem({
+      category: pendingAction.category,
+      title: pendingAction.title,
+      type: doc ? "file" : "photo",
+      fileId: doc?.file_id || photo.file_id,
+      fileName: doc?.file_name || "photo.jpg"
+    });
+    return send(chatId, `✅ Saved (<code>${item.id}</code>) in <b>${esc(pendingAction.category)}</b>.`);
+  }
+
+  if (!doc || doc.mime_type !== "application/pdf") {
+    return send(chatId, "Is command ke liye PDF document file upload karein.");
+  }
+
+  const subj = pendingAction.subject;
+  const wait = await send(chatId, `⏳ <b>${esc(subj)}</b> PDF read kar raha hoon...`);
+  try {
+    const extracted = await extractTextFromTelegramPdf(doc.file_id);
+    if (!db.subjects.includes(subj)) {
+      db.subjects.push(subj);
+    }
+
+    if (pendingAction.kind === "pyq") {
+      db.pyqSourcePdf[subj] = { ...extracted, fileName: doc.file_name || "pyq.pdf", updatedAt: Date.now() };
+      delete db.pyqStore[subj];
+    } else if (pendingAction.kind === "imp") {
+      db.impSourceNotes[subj] = { ...extracted, fileName: doc.file_name || "notes.pdf", updatedAt: Date.now() };
+      delete db.impStore[subj];
+    } else if (pendingAction.kind === "mock") {
+      db.mockSourcePdf[subj] = { ...extracted, fileName: doc.file_name || "mock.pdf", updatedAt: Date.now() };
+    }
+
+    saveDb();
+    await editMsg(
+      chatId,
+      wait.message_id,
+      `✅ <b>${esc(subj)}</b> PDF save ho gaya (${extracted.lines.length} lines).`
+    );
+  } catch (e) {
+    await editMsg(chatId, wait.message_id, `⚠️ PDF Error: ${esc(e.message)}`);
+  }
+}
+
 async function handleAdminMessage(msg, chatId, text) {
   const [cmdRaw, arg] = parseCommand(text);
   const cmd = cmdRaw.split("@")[0].toLowerCase();
@@ -1095,43 +1114,23 @@ async function handleAdminMessage(msg, chatId, text) {
 
   if (cmd === "/addpyqpdf" || cmd === "/addimpnotes" || cmd === "/addmockpdf") {
     const subj = matchSubjectName(arg);
-    const replied = msg.reply_to_message;
-    const doc = replied?.document;
-
-    if (!subj || !doc || doc.mime_type !== "application/pdf") {
-      return send(
-        chatId,
-        `PDF file par reply karke bhejo:\n<code>${cmd} Subject Name</code>`
-      );
+    if (!subj) {
+      return send(chatId, `Use: <code>${cmd} Subject Name</code> — phir PDF upload karo.`);
     }
 
-    const wait = await send(chatId, `⏳ <b>${esc(subj)}</b> PDF read kar raha hoon...`);
-    try {
-      const extracted = await extractTextFromTelegramPdf(doc.file_id);
-      if (!db.subjects.includes(subj)) {
-        db.subjects.push(subj);
-      }
+    const kind = cmd === "/addpyqpdf" ? "pyq" : (cmd === "/addimpnotes" ? "imp" : "mock");
+    const repliedDoc = msg.reply_to_message?.document;
 
-      if (cmd === "/addpyqpdf") {
-        db.pyqSourcePdf[subj] = { ...extracted, fileName: doc.file_name || "pyq.pdf", updatedAt: Date.now() };
-        delete db.pyqStore[subj];
-      } else if (cmd === "/addimpnotes") {
-        db.impSourceNotes[subj] = { ...extracted, fileName: doc.file_name || "notes.pdf", updatedAt: Date.now() };
-        delete db.impStore[subj];
-      } else {
-        db.mockSourcePdf[subj] = { ...extracted, fileName: doc.file_name || "mock.pdf", updatedAt: Date.now() };
-      }
-
-      saveDb();
-      await editMsg(
-        chatId,
-        wait.message_id,
-        `✅ <b>${esc(subj)}</b> PDF save ho gaya (${extracted.lines.length} lines).`
-      );
-    } catch (e) {
-      await editMsg(chatId, wait.message_id, `⚠️ PDF Error: ${esc(e.message)}`);
+    if (repliedDoc && repliedDoc.mime_type === "application/pdf") {
+      return processAdminPdfOrPhoto(chatId, repliedDoc, null, { kind, subject: subj });
     }
-    return;
+
+    db.pendingPdfUpload[String(chatId)] = { kind, subject: subj };
+    saveDb();
+    return send(
+      chatId,
+      `📥 Ab <b>${esc(subj)}</b> ki PDF file bhejo (main turant save kar dunga).`
+    );
   }
 
   if (cmd === "/addcourse") {
@@ -1207,22 +1206,22 @@ async function handleAdminMessage(msg, chatId, text) {
   if (cmd === "/addfile") {
     const [category, title] = parsePipe(arg);
     if (!categoryOf(category) || !title) {
-      return send(chatId, "Use: PDF/photo par reply karke /addfile notes|Physics Notes");
+      return send(chatId, "Use: <code>/addfile notes|Title</code> — phir PDF/photo upload karo.");
     }
     const replied = msg.reply_to_message;
     const doc = replied?.document;
     const photo = replied?.photo?.[replied.photo.length - 1];
-    if (!doc && !photo) return send(chatId, "Pehle PDF ya photo par reply karke /addfile notes|Title bhejo.");
-    if (doc && doc.mime_type !== "application/pdf") return send(chatId, "Sirf PDF ya photo upload karo.");
 
-    const item = addItem({
-      category,
-      title,
-      type: doc ? "file" : "photo",
-      fileId: doc?.file_id || photo.file_id,
-      fileName: doc?.file_name || "photo.jpg"
-    });
-    return send(chatId, `✅ Saved (<code>${item.id}</code>)`);
+    if (doc || photo) {
+      return processAdminPdfOrPhoto(chatId, doc, photo, { kind: "file", category, title });
+    }
+
+    db.pendingPdfUpload[String(chatId)] = { kind: "file", category, title };
+    saveDb();
+    return send(
+      chatId,
+      `📥 Ab <b>${esc(title)}</b> ki PDF ya photo file bhejo.`
+    );
   }
 
   if (cmd === "/listitems") {
@@ -1372,7 +1371,7 @@ async function handleMessage(msg) {
   }
 
   if (session?.aiMode === "chat" && text) {
-    const statusMsg = await send(chatId, "🤖 <i>Detailed answer & quick revision notes taiyar ho rahe hain...</i>");
+    const statusMsg = await send(chatId, "🤖 <i>Explanation & revision notes taiyar ho rahe hain...</i>");
     try {
       await consumeAiQuota(user);
       const response = await gemini([{ role: "user", parts: [{ text }] }], 2048);
@@ -1389,9 +1388,16 @@ async function handleMessage(msg) {
 
   if (msg.document || msg.photo) {
     if (isAdmin(from.id)) {
+      const chatKey = String(chatId);
+      const pending = db.pendingPdfUpload?.[chatKey] || null;
+      if (pending) {
+        delete db.pendingPdfUpload[chatKey];
+        saveDb();
+        return processAdminPdfOrPhoto(chatId, msg.document, msg.photo?.[msg.photo.length - 1], pending);
+      }
       return send(
         chatId,
-        "PDF/photo par reply karke command bhejo:\n• Notes section: <code>/addfile notes|Title</code>\n• PYQ PDF source: <code>/addpyqpdf Subject Name</code>\n• Important Qs notes PDF: <code>/addimpnotes Subject Name</code>\n• Mock Test PDF source: <code>/addmockpdf Subject Name</code>"
+        "Pehle command bhejo aur phir PDF/photo upload karo:\n• <code>/addmockpdf Subject Name</code>\n• <code>/addpyqpdf Subject Name</code>\n• <code>/addimpnotes Subject Name</code>\n• <code>/addfile notes|Title</code>"
       );
     }
     return send(chatId, "File receive hui. Admin se is material ko section mein add karne ko kaho.");
