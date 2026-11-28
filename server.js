@@ -174,6 +174,27 @@ function matchSubjectName(rawName) {
     || db.subjects.find(s => s.toLowerCase().includes(q))
     || cleaned;
 }
+function isWatermarkOrPromoLine(line) {
+  const s = String(line || "").replace(/\s+/g, " ").trim();
+  if (!s) return true;
+  return /carewell|youtube|whatsapp|telegram|instagram|facebook|www\.|http|\.com|\.in|\.org|family of learning|handwritten notes|free video lectures|page\s*\d+\s*(of\s*\d+)?/i.test(s);
+}
+
+function cleanWatermarkText(line) {
+  let s = String(line || "").replace(/\s+/g, " ").trim();
+  s = s
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\bwww\.\S+/gi, "")
+    .replace(/\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/gi, "")
+    .replace(/carewell\s*pharma(?:\s*[-–—]\s*a\s*family\s*of\s*learning)?/gi, "")
+    .replace(/search\s*["']?carewell\s*pharma["']?\s*on\s*youtube[^.\n]*/gi, "")
+    .replace(/for\s*download\s*free\s*pdf\s*handwritten\s*notes[^.\n]*/gi, "")
+    .replace(/\bpage\s*\d+\s*(of\s*\d+)?\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s;
+}
+
 async function extractTextFromTelegramPdf(fileId) {
   const fileInfo = await tg("getFile", { file_id: fileId });
   if (!fileInfo?.file_path) {
@@ -189,8 +210,8 @@ async function extractTextFromTelegramPdf(fileId) {
   const parsed = await pdfParse(Buffer.from(resp.data));
   const rawLines = String(parsed.text || "")
     .split(/\r?\n/)
-    .map(l => l.replace(/\s+/g, " ").trim())
-    .filter(Boolean);
+    .map(cleanWatermarkText)
+    .filter(l => l && !isWatermarkOrPromoLine(l));
 
   if (rawLines.join(" ").length < 25) {
     throw new Error("Is PDF se readable text nahi mila (scanned image PDF ho sakta hai).");
@@ -210,14 +231,19 @@ function buildStudyPdfFile(docTitle, subject, contentText) {
     const stream = fs.createWriteStream(filePath);
 
     doc.pipe(stream);
-    doc.fontSize(15).fillColor("#0f172a").text(docTitle, { align: "center" });
-    doc.moveDown(0.3);
-    doc.fontSize(11.5).fillColor("#1d4ed8").text(`Subject: ${subject}`, { align: "center" });
+    doc.fontSize(14).fillColor("#0f172a").text(docTitle, { align: "center" });
+    doc.moveDown(0.25);
+    doc.fontSize(11).fillColor("#1d4ed8").text(`Subject: ${subject}`, { align: "center" });
     doc.moveDown(0.5);
     doc.moveTo(45, doc.y).lineTo(550, doc.y).strokeColor("#cbd5e1").stroke();
     doc.moveDown(0.8);
 
-    doc.fontSize(10.5).fillColor("#1e293b").text(String(contentText || ""), {
+    const cleanedLines = String(contentText || "")
+      .split(/\r?\n/)
+      .map(cleanWatermarkText)
+      .filter(l => l && !isWatermarkOrPromoLine(l));
+
+    doc.fontSize(10.5).fillColor("#1e293b").text(cleanedLines.join("\n"), {
       align: "left",
       lineGap: 4
     });
@@ -330,14 +356,22 @@ function subjectListKeyboard(prefix) {
   return { inline_keyboard: rows };
 }
 function extractActualQuestionsFromPdfText(lines, kind, subject, batchNo = 1) {
-  const questionLines = lines.filter(line =>
+  const cleanPool = lines
+    .map(cleanWatermarkText)
+    .filter(l => l && !isWatermarkOrPromoLine(l));
+
+  const questionLines = cleanPool.filter(line =>
     line.includes("?") ||
     /^(q\.?\s*\d+|question\s*\d+|\d+[\).\s])/i.test(line) ||
     /\b(define|explain|write|discuss|classify|differentiate|what|why|how|state|describe)\b/i.test(line)
   );
 
-  const selected = (questionLines.length ? questionLines : lines).slice(0, 60);
-  const startIdx = ((batchNo - 1) * 12) % Math.max(1, selected.length);
+  const selected = (questionLines.length ? questionLines : cleanPool).slice(0, 60);
+  if (!selected.length) {
+    throw new Error("PDF mein saaf notes/questions nahi mile.");
+  }
+
+  const startIdx = ((batchNo - 1) * 12) % selected.length;
   const rotated = [];
 
   for (let i = 0; i < Math.min(12, selected.length); i++) {
@@ -505,11 +539,10 @@ function findMockSourceForTopic(topic) {
 }
 
 function isCleanStudyLine(line) {
-  const s = String(line || "").replace(/\s+/g, " ").trim();
+  const s = cleanWatermarkText(line);
+  if (!s || isWatermarkOrPromoLine(s)) return false;
   if (s.length < 18 || s.length > 180) return false;
-  if (/carewell|youtube|whatsapp|telegram|instagram|www\.|http|\.com|\.in|page\s*\d+|chapter\s*\d+|unit\s*\d+/i.test(s)) {
-    return false;
-  }
+  if (/page\s*\d+|chapter\s*\d+|unit\s*\d+/i.test(s)) return false;
   const words = s.split(/\s+/);
   const oddWords = words.filter(w => /[^a-zA-Z0-9()\-.,/:;'"%]/.test(w) || w.length > 18);
   if (oddWords.length > Math.max(1, Math.floor(words.length * 0.25))) {
@@ -519,7 +552,7 @@ function isCleanStudyLine(line) {
 }
 
 function extractConceptPhrase(sentence) {
-  const cleaned = String(sentence || "")
+  const cleaned = cleanWatermarkText(sentence)
     .replace(/^[•\-*\d.)]+\s*/, "")
     .replace(/\b(is|are|was|were|refers to|defined as|means|involves|helps in|used for)\b.*/i, "")
     .replace(/[^a-zA-Z0-9\s()-]/g, "")
@@ -540,12 +573,14 @@ function buildExamQuestionsFromPdf(sourceObj, targetCount, topic) {
   }
 
   const cleanLines = sourceObj.lines
-    .map(l => String(l || "").replace(/\s+/g, " ").trim())
+    .map(cleanWatermarkText)
     .filter(isCleanStudyLine);
 
   const pool = cleanLines.length >= 8
     ? cleanLines
-    : sourceObj.lines.filter(l => String(l || "").trim().length >= 15);
+    : sourceObj.lines
+        .map(cleanWatermarkText)
+        .filter(l => l && !isWatermarkOrPromoLine(l) && l.length >= 15);
 
   if (!pool.length) {
     throw new Error("Uploaded PDF mein exam questions banane ke liye saaf text nahi mila.");
@@ -906,23 +941,30 @@ function adminHelp() {
 <b>📢 UPDATE / BROADCAST</b>
 <code>/update Aapka update message</code>
 <code>/broadcast Aapka update message</code>
+<code>/clearupdate</code> — Latest update hatayein
 
-<b>🎓 COURSES & SUBJECTS (ADMIN ADD KAREGA)</b>
+<b>🎓 COURSES & SUBJECTS</b>
 <code>/addcourse Course Name</code> / <code>/listcourses</code> / <code>/deletecourse ID</code>
 <code>/addsubject Subject Name</code> / <code>/removesubject Subject Name</code> / <code>/listsubjects</code>
 
-<b>📄 ALAG-ALAG PDF UPLOAD (PEHLE COMMAND, PHIR PDF)</b>
+<b>📄 PDF SOURCES (PEHLE COMMAND, PHIR PDF UPLOAD)</b>
 <code>/addpyqpdf Subject Name</code> — PYQ PDF
 <code>/addimpnotes Subject Name</code> — Important Questions ke liye Notes PDF
 <code>/addmockpdf Subject Name</code> — Mock Test (120Q/60m & 50Q/30m, -1/3) PDF
 <code>/addfile notes|Title</code> — Notes / Syllabus / Lecture PDF ya photo
+
+<b>🗑 REMOVE PDF / ITEMS</b>
+<code>/removepyqpdf Subject Name</code>
+<code>/removeimpnotes Subject Name</code>
+<code>/removemockpdf Subject Name</code>
+<code>/deleteitem ID</code>
 
 <b>📒 NOTES / SYLLABUS / LECTURE</b>
 <code>/addbutton notes|Physics</code>
 <code>/addsub ITEM_ID|Chapter 1</code>
 <code>/addlink syllabus|Syllabus|https://example.com</code>
 <code>/addvideo lecture|Lecture 1|https://example.com/video</code>
-<code>/listitems notes</code> / <code>/deleteitem ID</code> / <code>/renameitem ID|New Title</code>
+<code>/listitems notes</code> / <code>/renameitem ID|New Title</code>
 
 <b>⚙️ OTHER</b>
 <code>/stats</code>`;
@@ -1016,6 +1058,12 @@ async function handleAdminMessage(msg, chatId, text) {
     return send(chatId, `✅ Update bhej diya gaya!\n📤 Delivered: <b>${sent}</b>\n⚠️ Failed: <b>${failed}</b>`);
   }
 
+  if (cmd === "/clearupdate") {
+    db.latestUpdate = "";
+    saveDb();
+    return send(chatId, "🗑️ Latest Update clear kar diya gaya.");
+  }
+
   if (cmd === "/addpyqpdf" || cmd === "/addimpnotes" || cmd === "/addmockpdf") {
     const subj = matchSubjectName(arg);
     if (!subj) {
@@ -1035,6 +1083,38 @@ async function handleAdminMessage(msg, chatId, text) {
       chatId,
       `📥 Ab <b>${esc(subj)}</b> ki PDF file bhejo.`
     );
+  }
+
+  if (cmd === "/removepyqpdf") {
+    const subj = matchSubjectName(arg);
+    if (!subj || !db.pyqSourcePdf[subj]) {
+      return send(chatId, "Is subject ka PYQ PDF nahi mila. Use: <code>/removepyqpdf Subject Name</code>");
+    }
+    delete db.pyqSourcePdf[subj];
+    delete db.pyqStore[subj];
+    saveDb();
+    return send(chatId, `🗑️ <b>${esc(subj)}</b> ka PYQ PDF remove kar diya gaya.`);
+  }
+
+  if (cmd === "/removeimpnotes") {
+    const subj = matchSubjectName(arg);
+    if (!subj || !db.impSourceNotes[subj]) {
+      return send(chatId, "Is subject ka Important Notes PDF nahi mila. Use: <code>/removeimpnotes Subject Name</code>");
+    }
+    delete db.impSourceNotes[subj];
+    delete db.impStore[subj];
+    saveDb();
+    return send(chatId, `🗑️ <b>${esc(subj)}</b> ka Important Notes PDF remove kar diya gaya.`);
+  }
+
+  if (cmd === "/removemockpdf") {
+    const subj = matchSubjectName(arg);
+    if (!subj || !db.mockSourcePdf[subj]) {
+      return send(chatId, "Is subject ka Mock PDF nahi mila. Use: <code>/removemockpdf Subject Name</code>");
+    }
+    delete db.mockSourcePdf[subj];
+    saveDb();
+    return send(chatId, `🗑️ <b>${esc(subj)}</b> ka Mock Test PDF remove kar diya gaya.`);
   }
 
   if (cmd === "/addcourse") {
