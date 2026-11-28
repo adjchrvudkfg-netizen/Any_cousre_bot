@@ -676,41 +676,117 @@ function findMockSourceForTopic(topic) {
   return null;
 }
 
-function buildQuestionsFromPdfSource(sourceObj, targetCount, topic) {
+function isCleanStudyLine(line) {
+  const s = String(line || "").replace(/\s+/g, " ").trim();
+  if (s.length < 18 || s.length > 180) return false;
+  if (/carewell|youtube|whatsapp|telegram|instagram|www\.|http|\.com|\.in|page\s*\d+|chapter\s*\d+|unit\s*\d+/i.test(s)) {
+    return false;
+  }
+  const words = s.split(/\s+/);
+  const oddWords = words.filter(w => /[^a-zA-Z0-9()\-.,/:;'"%]/.test(w) || w.length > 18);
+  if (oddWords.length > Math.max(1, Math.floor(words.length * 0.25))) {
+    return false;
+  }
+  return words.length >= 4;
+}
+
+function extractConceptPhrase(sentence) {
+  const cleaned = String(sentence || "")
+    .replace(/^[•\-*\d.)]+\s*/, "")
+    .replace(/\b(is|are|was|were|refers to|defined as|means|involves|helps in|used for)\b.*/i, "")
+    .replace(/[^a-zA-Z0-9\s()-]/g, "")
+    .trim();
+
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return words.slice(0, 4).join(" ");
+  }
+  return sentence.split(/\s+/).slice(0, 3).join(" ");
+}
+
+function buildExamQuestionsFromPdf(sourceObj, targetCount, topic) {
   if (!sourceObj || !Array.isArray(sourceObj.lines) || !sourceObj.lines.length) {
     throw new Error(
-      `Mock test ke liye "${topic}" ki koi PDF upload nahi hui hai. Admin se /addmockpdf ${topic} bhej kar PDF upload karne ko kaho.`
+      `Mock test ke liye "${topic}" ki koi PDF upload nahi hui hai. Pehle /addmockpdf ${topic} bhej kar PDF upload karein.`
     );
   }
 
-  const lines = sourceObj.lines.filter(l => l.length >= 12);
-  if (!lines.length) {
-    throw new Error("Uploaded PDF mein mock test banane ke liye text nahi mila.");
+  const cleanLines = sourceObj.lines
+    .map(l => String(l || "").replace(/\s+/g, " ").trim())
+    .filter(isCleanStudyLine);
+
+  const pool = cleanLines.length >= 8
+    ? cleanLines
+    : sourceObj.lines.filter(l => String(l || "").trim().length >= 15);
+
+  if (!pool.length) {
+    throw new Error("Uploaded PDF mein exam questions banane ke liye saaf text nahi mila.");
   }
 
+  const distractorsPool = [
+    "It has no role in normal physiological or subject function",
+    "It occurs only after complete cell or system failure",
+    "It is unrelated to the given topic or process",
+    "It reverses normal regulation without any mechanism"
+  ];
+
   const questions = [];
+  const letters = ["A", "B", "C", "D"];
+
   for (let i = 0; i < targetCount; i++) {
-    const mainLine = lines[i % lines.length];
-    const wrong1 = lines[(i + 7) % lines.length];
-    const wrong2 = lines[(i + 19) % lines.length];
-    const wrong3 = lines[(i + 31) % lines.length];
+    const fact = pool[i % pool.length].replace(/\s+/g, " ").trim();
+    const concept = extractConceptPhrase(fact);
+    const otherFact1 = pool[(i + 3) % pool.length].slice(0, 68);
+    const otherFact2 = pool[(i + 7) % pool.length].slice(0, 68);
 
-    const qText = mainLine.includes("?")
-      ? mainLine
-      : `PDF Question (${topic}): Which statement matches the uploaded PDF for "${mainLine.slice(0, 75)}"?`;
+    const qType = i % 3;
+    let questionText = "";
+    let correctOption = "";
+    let wrongOptions = [];
 
-    const options = [
-      mainLine.slice(0, 58),
-      wrong1.slice(0, 58),
-      wrong2.slice(0, 58),
-      wrong3.slice(0, 58)
-    ];
+    if (qType === 0) {
+      questionText = `Exam Question (${topic}): Which of the following best describes "${concept}" based on your study notes?`;
+      correctOption = fact.slice(0, 72);
+      wrongOptions = [
+        distractorsPool[0],
+        distractorsPool[1],
+        distractorsPool[2]
+      ];
+    } else if (qType === 1) {
+      questionText = `Exam Question (${topic}): In the context of "${concept}", which statement is correct?`;
+      correctOption = fact.slice(0, 72);
+      wrongOptions = [
+        otherFact1,
+        distractorsPool[2],
+        distractorsPool[3]
+      ];
+    } else {
+      questionText = `Exam Question (${topic}): Which key point from the PDF is associated with "${concept}"?`;
+      correctOption = fact.slice(0, 72);
+      wrongOptions = [
+        otherFact2,
+        distractorsPool[0],
+        distractorsPool[3]
+      ];
+    }
+
+    const correctIdx = i % 4;
+    const finalOptions = [];
+    let wIdx = 0;
+    for (let optPos = 0; optPos < 4; optPos++) {
+      if (optPos === correctIdx) {
+        finalOptions.push(correctOption);
+      } else {
+        finalOptions.push(wrongOptions[wIdx % wrongOptions.length]);
+        wIdx++;
+      }
+    }
 
     questions.push({
-      question: qText,
-      options,
-      correct: "A",
-      explanation: `Source PDF: ${sourceObj.fileName || topic}`
+      question: questionText,
+      options: finalOptions,
+      correct: letters[correctIdx],
+      explanation: fact
     });
   }
 
@@ -720,7 +796,7 @@ function buildQuestionsFromPdfSource(sourceObj, targetCount, topic) {
 function generateMockSetFromPdf(mode, title, topic) {
   const cfg = MOCK_CONFIG[mode] || MOCK_CONFIG.unit;
   const src = findMockSourceForTopic(topic);
-  const questions = buildQuestionsFromPdfSource(src, cfg.totalQuestions, topic);
+  const questions = buildExamQuestionsFromPdf(src, cfg.totalQuestions, topic);
 
   const id = uid();
   db.tests[id] = {
@@ -754,7 +830,7 @@ async function showMockMenu(chatId, messageId) {
     `      <b>🎯 MOCK TEST</b>`,
     `╚══════════════════════╝`,
     ``,
-    `• <b>Source:</b> Sirf admin ki uploaded PDF se`,
+    `• <b>Source:</b> Admin ki uploaded PDF se exam MCQs`,
     `• <b>Full Course:</b> 120 Questions • 60 Min • <code>-1/3</code>`,
     `• <b>Unit Test:</b> 50 Questions • 30 Min • <code>-1/3</code>`,
     `──────────────────────`
