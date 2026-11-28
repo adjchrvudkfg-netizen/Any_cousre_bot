@@ -1,4 +1,3 @@
-
 const express = require("express");
 const axios = require("axios");
 const fs = require("fs");
@@ -64,7 +63,6 @@ function loadDb() {
     console.error("Database load failed:", e.message);
   }
 }
-
 // DATABASE SAVE
 function saveDb() {
   try {
@@ -112,6 +110,32 @@ async function send(chatId, text, extra = {}) {
     parse_mode: "HTML",
     ...extra
   });
+}
+
+async function editMsg(chatId, messageId, text, extra = {}) {
+  try {
+    return await tg("editMessageText", {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      parse_mode: "HTML",
+      ...extra
+    });
+  } catch (e) {
+    if (String(e.message || "").includes("message is not modified")) {
+      return null;
+    }
+    return send(chatId, text, extra);
+  }
+}
+
+async function deleteMsg(chatId, messageId) {
+  try {
+    await tg("deleteMessage", {
+      chat_id: chatId,
+      message_id: messageId
+    });
+  } catch (_) {}
 }
 
 async function answer(cq, text = "", alert = false) {
@@ -190,22 +214,45 @@ function getChildren(category, parentId = null) {
       (x.parentId || null) === (parentId || null)
   );
 }
+// STYLISH HOME TEXT
+function homeText(user) {
+  const aiStatus = db.settings.geminiEnabled
+    ? `Active (Limit: ${db.settings.dailyAiLimit}/day)`
+    : "Maintenance";
 
-// MAIN MENU
+  return [
+    `╔══════════════════════╗`,
+    `       <b>📚 STUDY BOT HUB</b>`,
+    `╚══════════════════════╝`,
+    ``,
+    `👋 Namaste, <b>${esc(user.name)}</b>!`,
+    `Aapka smart study dashboard ready hai.`,
+    ``,
+    `──────────────────────`,
+    `📌 <b>Quick Overview</b>`,
+    `• <b>Notes:</b> Blue button (Priority study notes)`,
+    `• <b>Other Sections:</b> Green buttons`,
+    `• <b>AI Tutor:</b> ${esc(aiStatus)}`,
+    `──────────────────────`,
+    `👇 <i>Neeche se apna study section chuniye:</i>`
+  ].join("\n");
+}
+
+// MAIN MENU (Notes = Blue / primary, Others = Green / success)
 function menuKeyboard() {
   return {
     inline_keyboard: [
       [
-        { text: "📒 Notes", callback_data: "cat_notes" },
-        { text: "📚 Syllabus", callback_data: "cat_syllabus" }
+        { text: "📒 Notes", callback_data: "cat_notes", style: "primary" },
+        { text: "📚 Syllabus", callback_data: "cat_syllabus", style: "success" }
       ],
       [
-        { text: "📝 PYQ", callback_data: "cat_pyq" },
-        { text: "🎯 Mock Test", callback_data: "cat_mock" }
+        { text: "📝 PYQ", callback_data: "cat_pyq", style: "success" },
+        { text: "🎯 Mock Test", callback_data: "cat_mock", style: "success" }
       ],
       [
-        { text: "🤖 AI Assistant", callback_data: "ai_start" },
-        { text: "🎥 Lecture", callback_data: "cat_lecture" }
+        { text: "🤖 AI Assistant", callback_data: "ai_start", style: "success" },
+        { text: "🎥 Lecture", callback_data: "cat_lecture", style: "success" }
       ]
     ]
   };
@@ -214,6 +261,7 @@ function menuKeyboard() {
 // CATEGORY BUTTONS
 function folderKeyboard(category, parentId = null) {
   const children = getChildren(category, parentId);
+  const btnStyle = category === "notes" ? "primary" : "success";
 
   const rows = children.map(item => [{
     text: `${
@@ -221,27 +269,33 @@ function folderKeyboard(category, parentId = null) {
       item.type === "link" ? "🔗" :
       item.type === "video" ? "▶️" : "📄"
     } ${item.title}`.slice(0, 60),
-
-    callback_data: `item_${item.id}`
+    callback_data: `item_${item.id}`,
+    style: btnStyle
   }]);
 
   if (parentId) {
+    const parentItem = getItem(parentId);
+    const backCb = parentItem?.parentId
+      ? `item_${parentItem.parentId}`
+      : `cat_${category}`;
+
     rows.push([
-      { text: "⬅️ Back", callback_data: `item_${parentId}` }
+      { text: "⬅️ Back", callback_data: backCb, style: "success" },
+      { text: "🏠 Main Menu", callback_data: "home", style: "success" }
     ]);
   } else {
     rows.push([
-      { text: "🏠 Main Menu", callback_data: "home" }
+      { text: "🏠 Main Menu", callback_data: "home", style: "success" }
     ]);
   }
 
   return { inline_keyboard: rows };
 }
 
-// SHOW CATEGORY
-async function showCategory(chatId, category, parentId = null) {
+// SHOW CATEGORY (Edits existing message)
+async function showCategory(chatId, messageId, category, parentId = null) {
   if (category === "mock" && !parentId) {
-    return showTests(chatId);
+    return showTests(chatId, messageId);
   }
 
   const title = parentId
@@ -250,25 +304,29 @@ async function showCategory(chatId, category, parentId = null) {
 
   const children = getChildren(category, parentId);
 
-  if (!children.length) {
-    return send(
-      chatId,
-      `${esc(title)}\n\nAbhi yahan content available nahi hai.`,
-      {
-        reply_markup: folderKeyboard(category, parentId)
-      }
-    );
-  }
+  const body = !children.length
+    ? [
+        `╔══════════════════════╗`,
+        `  <b>${esc(title)}</b>`,
+        `╚══════════════════════╝`,
+        ``,
+        `📭 <i>Abhi yahan content available nahi hai.</i>`,
+        `──────────────────────`
+      ].join("\n")
+    : [
+        `╔══════════════════════╗`,
+        `  <b>${esc(title)}</b>`,
+        `╚══════════════════════╝`,
+        ``,
+        `📂 Total items: <b>${children.length}</b>`,
+        `Apna material select karo:`,
+        `──────────────────────`
+      ].join("\n");
 
-  return send(
-    chatId,
-    `<b>${esc(title)}</b>\n\nApna material select karo:`,
-    {
-      reply_markup: folderKeyboard(category, parentId)
-    }
-  );
+  return editMsg(chatId, messageId, body, {
+    reply_markup: folderKeyboard(category, parentId)
+  });
 }
-
 // SEND ORIGINAL PDF / PHOTO
 async function sendStoredFile(chatId, item) {
   if (!item.fileId) {
@@ -298,45 +356,60 @@ async function sendStoredFile(chatId, item) {
 }
 
 // OPEN CONTENT
-async function showItem(chatId, itemId) {
+async function showItem(chatId, messageId, itemId) {
   const item = getItem(itemId);
 
   if (!item) {
-    return send(chatId, "Yeh item nahi mila.");
+    return editMsg(chatId, messageId, "⚠️ Yeh item nahi mila.", {
+      reply_markup: {
+        inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
+      }
+    });
   }
 
   if (item.type === "folder") {
-    return showCategory(chatId, item.category, item.id);
+    return showCategory(chatId, messageId, item.category, item.id);
   }
 
+  const backCb = item.parentId ? `item_${item.parentId}` : `cat_${item.category}`;
+
   if (item.type === "link" || item.type === "video") {
-    return send(
-      chatId,
-      `📚 <b>${esc(item.title)}</b>\n\nLink open karne ke liye neeche tap karo.`,
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "▶️ Open", url: item.url }],
-            [{
-              text: "⬅️ Back",
-              callback_data: `cat_${item.category}`
-            }]
+    const text = [
+      `╔══════════════════════╗`,
+      `  <b>${esc(item.title)}</b>`,
+      `╚══════════════════════╝`,
+      ``,
+      `🔗 Link open karne ke liye neeche tap karo.`,
+      `──────────────────────`
+    ].join("\n");
+
+    return editMsg(chatId, messageId, text, {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "▶️ Open", url: item.url, style: "success" }],
+          [
+            { text: "⬅️ Back", callback_data: backCb, style: "success" },
+            { text: "🏠 Main Menu", callback_data: "home", style: "success" }
           ]
-        }
+        ]
       }
-    );
+    });
   }
 
   if (item.type === "file" || item.type === "photo") {
+    await deleteMsg(chatId, messageId);
     await sendStoredFile(chatId, item);
 
     return send(
       chatId,
-      "⬅️ Wapas jaane ke liye category kholo.",
+      "──────────────────────\n✅ File bhej di gayi hai.\n⬅️ Wapas jaane ke liye button dabao:",
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🏠 Main Menu", callback_data: "home" }]
+            [
+              { text: "⬅️ Back", callback_data: backCb, style: "success" },
+              { text: "🏠 Main Menu", callback_data: "home", style: "success" }
+            ]
           ]
         }
       }
@@ -457,7 +530,6 @@ async function gemini(contents) {
 
   return answerText;
 }
-
 // LONG MESSAGE SUPPORT
 function splitTelegram(text, max = 3900) {
   const out = [];
@@ -483,34 +555,48 @@ async function replyLong(chatId, text) {
 }
 
 // MOCK TEST SYSTEM
-async function showTests(chatId) {
+async function showTests(chatId, messageId = null) {
   const tests = Object.values(db.tests);
 
   const rows = tests.map(t => [{
     text: `📝 ${t.title} (${t.questions.length} Q)`,
-    callback_data: `test_${t.id}`
+    callback_data: `test_${t.id}`,
+    style: "success"
   }]);
 
   rows.push([
-    { text: "🏠 Main Menu", callback_data: "home" }
+    { text: "🏠 Main Menu", callback_data: "home", style: "success" }
   ]);
 
-  return send(
-    chatId,
-    "<b>🎯 MOCK TEST</b>\n\nTest select karo:",
-    {
-      reply_markup: {
-        inline_keyboard: rows
-      }
-    }
-  );
+  const text = [
+    `╔══════════════════════╗`,
+    `      <b>🎯 MOCK TEST</b>`,
+    `╚══════════════════════╝`,
+    ``,
+    tests.length ? "Test select karo:" : "<i>Abhi koi mock test available nahi hai.</i>",
+    `──────────────────────`
+  ].join("\n");
+
+  if (messageId) {
+    return editMsg(chatId, messageId, text, {
+      reply_markup: { inline_keyboard: rows }
+    });
+  }
+
+  return send(chatId, text, {
+    reply_markup: { inline_keyboard: rows }
+  });
 }
 
-async function startTest(chatId, userId, testId) {
+async function startTest(chatId, messageId, userId, testId) {
   const test = db.tests[testId];
 
   if (!test || !test.questions.length) {
-    return send(chatId, "Is test mein abhi questions nahi hain.");
+    return editMsg(chatId, messageId, "⚠️ Is test mein abhi questions nahi hain.", {
+      reply_markup: {
+        inline_keyboard: [[{ text: "⬅️ Back", callback_data: "cat_mock", style: "success" }]]
+      }
+    });
   }
 
   db.sessions[userId] = {
@@ -522,10 +608,10 @@ async function startTest(chatId, userId, testId) {
 
   saveDb();
 
-  return sendQuestion(chatId, userId);
+  return sendQuestion(chatId, userId, messageId);
 }
 
-async function sendQuestion(chatId, userId) {
+async function sendQuestion(chatId, userId, messageId = null) {
   const session = db.sessions[userId];
 
   if (!session) {
@@ -541,26 +627,34 @@ async function sendQuestion(chatId, userId) {
   const q = test.questions[session.index];
 
   if (!q) {
-    return finishTest(chatId, userId);
+    return finishTest(chatId, userId, messageId);
   }
 
   const opts = q.options.map((o, i) => [{
     text: `${"ABCD"[i]}. ${o}`.slice(0, 60),
-    callback_data: `ans_${"ABCD"[i]}`
+    callback_data: `ans_${"ABCD"[i]}`,
+    style: "success"
   }]);
 
-  return send(
-    chatId,
-    `<b>${esc(test.title)}</b>\nQuestion ${session.index + 1}/${test.questions.length}\n\n${esc(q.question)}`,
-    {
-      reply_markup: {
-        inline_keyboard: opts
-      }
-    }
-  );
+  const text = [
+    `<b>${esc(test.title)}</b> • Q ${session.index + 1}/${test.questions.length}`,
+    `──────────────────────`,
+    `${esc(q.question)}`,
+    `──────────────────────`
+  ].join("\n");
+
+  if (messageId) {
+    return editMsg(chatId, messageId, text, {
+      reply_markup: { inline_keyboard: opts }
+    });
+  }
+
+  return send(chatId, text, {
+    reply_markup: { inline_keyboard: opts }
+  });
 }
 
-async function finishTest(chatId, userId) {
+async function finishTest(chatId, userId, messageId = null) {
   const session = db.sessions[userId];
 
   if (!session) {
@@ -588,12 +682,30 @@ async function finishTest(chatId, userId) {
   delete db.sessions[userId];
   saveDb();
 
-  return send(
-    chatId,
-    `<b>🏁 TEST RESULT</b>\n\nScore: <b>${score}/${test.questions.length}</b>\n\n${esc(detail)}`
-  );
-}
+  const text = [
+    `╔══════════════════════╗`,
+    `     <b>🏁 TEST RESULT</b>`,
+    `╚══════════════════════╝`,
+    ``,
+    `Score: <b>${score}/${test.questions.length}</b>`,
+    `──────────────────────`,
+    esc(detail)
+  ].join("\n");
 
+  if (messageId) {
+    return editMsg(chatId, messageId, text, {
+      reply_markup: {
+        inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
+      }
+    });
+  }
+
+  return send(chatId, text, {
+    reply_markup: {
+      inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
+    }
+  });
+}
 // ADMIN COMMAND HANDLER
 async function handleAdminMessage(msg, chatId, text) {
   const [cmdRaw, arg] = parseCommand(text);
@@ -685,7 +797,7 @@ async function handleAdminMessage(msg, chatId, text) {
     );
   }
 
-// ADD ORIGINAL PDF / PHOTO
+  // ADD ORIGINAL PDF / PHOTO
   if (cmd === "/addfile") {
     const [category, title] = parsePipe(arg);
 
@@ -894,7 +1006,6 @@ async function handleAdminMessage(msg, chatId, text) {
       ).join("\n") || "No tests."
     );
   }
-
   // GEMINI ON / OFF
   if (cmd === "/setgemini") {
     const v = arg.toLowerCase();
@@ -944,7 +1055,7 @@ async function handleAdminMessage(msg, chatId, text) {
     return send(chatId, `Daily AI limit ${n} set.`);
   }
 
-// GEMINI QUESTION GENERATOR
+  // GEMINI QUESTION GENERATOR
   if (cmd === "/geminigenerate") {
     const [topic, countRaw] = parsePipe(arg);
 
@@ -1038,13 +1149,9 @@ async function handleMessage(msg) {
     delete db.sessions[userId];
     saveDb();
 
-    return send(
-      chatId,
-      `📚 <b>STUDY BOT</b>\n\nWelcome, ${esc(user.name)}!\nApna study section select karo.`,
-      {
-        reply_markup: menuKeyboard()
-      }
-    );
+    return send(chatId, homeText(user), {
+      reply_markup: menuKeyboard()
+    });
   }
 
   // ADMIN
@@ -1063,7 +1170,12 @@ async function handleMessage(msg) {
 
     return send(
       chatId,
-      "🤖 Gemini AI ready.\nApna question bhejo.\nBand karne ke liye /stopai bhejo."
+      "🤖 Gemini AI ready.\nApna question bhejo.\nBand karne ke liye /stopai bhejo.",
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
+        }
+      }
     );
   }
 
@@ -1072,7 +1184,9 @@ async function handleMessage(msg) {
     delete db.sessions[userId];
     saveDb();
 
-    return send(chatId, "AI chat mode band ho gaya.");
+    return send(chatId, homeText(user), {
+      reply_markup: menuKeyboard()
+    });
   }
 
   // GEMINI AI CHAT
@@ -1126,7 +1240,6 @@ async function handleMessage(msg) {
     );
   }
 }
-
 // SERVER HOME
 app.get("/", (_req, res) => {
   res.status(200).send("STUDY BOT server is running.");
@@ -1153,7 +1266,9 @@ app.post("/webhook", async (req, res) => {
     if (update.callback_query) {
       const cq = update.callback_query;
       const chatId = cq.message.chat.id;
+      const messageId = cq.message.message_id;
       const userId = String(cq.from.id);
+      const user = getUser(cq.from);
       const data = cq.data;
 
       await answer(cq);
@@ -1163,23 +1278,19 @@ app.post("/webhook", async (req, res) => {
         delete db.sessions[userId];
         saveDb();
 
-        return send(
-          chatId,
-          "<b>📚 STUDY BOT</b>\nChoose a section:",
-          {
-            reply_markup: menuKeyboard()
-          }
-        );
+        return editMsg(chatId, messageId, homeText(user), {
+          reply_markup: menuKeyboard()
+        });
       }
 
       // CATEGORY
       if (data.startsWith("cat_")) {
-        return showCategory(chatId, data.slice(4));
+        return showCategory(chatId, messageId, data.slice(4));
       }
 
       // CONTENT
       if (data.startsWith("item_")) {
-        return showItem(chatId, data.slice(5));
+        return showItem(chatId, messageId, data.slice(5));
       }
 
       // AI ASSISTANT
@@ -1187,15 +1298,29 @@ app.post("/webhook", async (req, res) => {
         db.sessions[userId] = { aiMode: true };
         saveDb();
 
-        return send(
+        return editMsg(
           chatId,
-          "🤖 Gemini AI ready.\nApna question text mein bhejo.\n/stopai se exit karo."
+          messageId,
+          [
+            `╔══════════════════════╗`,
+            `    <b>🤖 GEMINI AI TUTOR</b>`,
+            `╚══════════════════════╝`,
+            ``,
+            `Apna question text mein bhejo.`,
+            `Exit karne ke liye <code>/stopai</code> bhejo.`,
+            `──────────────────────`
+          ].join("\n"),
+          {
+            reply_markup: {
+              inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
+            }
+          }
         );
       }
 
       // MOCK TEST
       if (data.startsWith("test_")) {
-        return startTest(chatId, userId, data.slice(5));
+        return startTest(chatId, messageId, userId, data.slice(5));
       }
 
       // TEST ANSWER
@@ -1203,9 +1328,15 @@ app.post("/webhook", async (req, res) => {
         const session = db.sessions[userId];
 
         if (!session || !db.tests[session.testId]) {
-          return send(
+          return editMsg(
             chatId,
-            "Test session expire ho gaya. Dobara test kholo."
+            messageId,
+            "⚠️ Test session expire ho gaya. Dobara test kholo.",
+            {
+              reply_markup: {
+                inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
+              }
+            }
           );
         }
 
@@ -1214,7 +1345,7 @@ app.post("/webhook", async (req, res) => {
 
         saveDb();
 
-        return sendQuestion(chatId, userId);
+        return sendQuestion(chatId, userId, messageId);
       }
     }
   } catch (e) {
