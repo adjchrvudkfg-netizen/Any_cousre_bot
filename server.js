@@ -31,21 +31,12 @@ const CATEGORY_LABELS = {
   mock: "🎯 Mock Test",
   lecture: "🎥 Lecture"
 };
-
-const DEFAULT_SUBJECTS = [
-  "Pharmaceutical Analysis & Organic Chemistry",
-  "Human Anatomy & Physiology 1",
-  "Pharmaceutics",
-  "Pharmacognosy",
-  "Python",
-  "Communication Skills"
-];
 const db = {
   users: {},
   courses: [],
+  subjects: [],
   items: [],
   tests: {},
-  subjects: [...DEFAULT_SUBJECTS],
   pyqSourcePdf: {},
   pyqStore: {},
   impSourceNotes: {},
@@ -53,11 +44,6 @@ const db = {
   mockSourcePdf: {},
   pendingPdfUpload: {},
   latestUpdate: "",
-  settings: {
-    geminiEnabled: true,
-    geminiModel: "",
-    dailyAiLimit: 50
-  },
   sessions: {}
 };
 
@@ -69,13 +55,9 @@ function loadDb() {
 
       db.users ||= {};
       db.courses ||= [];
+      db.subjects = Array.isArray(saved.subjects) ? saved.subjects : [];
       db.items ||= [];
       db.tests ||= {};
-      db.subjects = Array.isArray(saved.subjects) && saved.subjects.length
-        ? saved.subjects
-        : (Array.isArray(saved.pyqSubjects) && saved.pyqSubjects.length
-          ? saved.pyqSubjects
-          : [...DEFAULT_SUBJECTS]);
       db.pyqSourcePdf ||= {};
       db.pyqStore ||= {};
       db.impSourceNotes ||= {};
@@ -84,12 +66,6 @@ function loadDb() {
       db.pendingPdfUpload ||= {};
       db.latestUpdate = typeof saved.latestUpdate === "string" ? saved.latestUpdate : "";
       db.sessions ||= {};
-      db.settings = {
-        geminiEnabled: true,
-        geminiModel: "",
-        dailyAiLimit: 50,
-        ...(saved.settings || {})
-      };
     } else {
       saveDb();
     }
@@ -177,9 +153,7 @@ function getUser(from) {
   if (!db.users[id]) {
     db.users[id] = {
       id,
-      name: from.first_name || "Student",
-      aiCount: 0,
-      aiDay: new Date().toISOString().slice(0, 10)
+      name: from.first_name || "Student"
     };
   }
   db.users[id].name = from.first_name || db.users[id].name;
@@ -193,11 +167,12 @@ function categoryOf(value) {
 }
 
 function matchSubjectName(rawName) {
-  const q = String(rawName || "").trim().toLowerCase();
-  if (!q) return null;
+  const cleaned = String(rawName || "").trim();
+  if (!cleaned) return null;
+  const q = cleaned.toLowerCase();
   return db.subjects.find(s => s.toLowerCase() === q)
     || db.subjects.find(s => s.toLowerCase().includes(q))
-    || String(rawName || "").trim();
+    || cleaned;
 }
 async function extractTextFromTelegramPdf(fileId) {
   const fileInfo = await tg("getFile", { file_id: fileId });
@@ -282,13 +257,9 @@ async function sendLocalPdfAndCleanup(chatId, filePath, caption, extra = {}) {
   }
 }
 function homeText(user) {
-  const aiStatus = db.settings.geminiEnabled
-    ? `Active (${db.settings.dailyAiLimit}/day)`
-    : "Maintenance";
-
   const courseLine = db.courses.length
     ? db.courses.map(c => `• <b>${esc(c.name)}</b>`).join("\n")
-    : "• Default Study Track";
+    : "• Abhi koi course add nahi hua";
 
   const lines = [
     `╔══════════════════════╗`,
@@ -316,7 +287,6 @@ function homeText(user) {
     `• <b>PYQ & Mock Test:</b> Sirf admin PDF se`,
     `• <b>Other Sections:</b> Green buttons`,
     `• <b>Mock Test:</b> Full (120Q/60m) & Unit (50Q/30m), -1/3`,
-    `• <b>AI Tutor:</b> ${esc(aiStatus)}`,
     `──────────────────────`,
     `👇 <i>Neeche se section chuniye:</i>`
   );
@@ -339,7 +309,6 @@ function menuKeyboard() {
         { text: "🎯 Mock Test", callback_data: "mock_menu", style: "success" }
       ],
       [
-        { text: "🤖 AI Assistant", callback_data: "ai_start", style: "success" },
         { text: "🎥 Lecture", callback_data: "cat_lecture", style: "success" }
       ]
     ]
@@ -347,6 +316,11 @@ function menuKeyboard() {
 }
 
 function subjectListKeyboard(prefix) {
+  if (!db.subjects.length) {
+    return {
+      inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
+    };
+  }
   const rows = db.subjects.map((subj, idx) => [{
     text: `📄 ${subj}`.slice(0, 60),
     callback_data: `${prefix}_${idx}`,
@@ -354,152 +328,6 @@ function subjectListKeyboard(prefix) {
   }]);
   rows.push([{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]);
   return { inline_keyboard: rows };
-}
-let cachedGeminiModel = "";
-let cachedApiVersion = "v1beta";
-
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-
-const AI_SYSTEM_INSTRUCTION = [
-  "You are a clear, knowledgeable teacher and exam tutor.",
-  "Always give a genuinely helpful, accurate, and well-explained answer to the user's question or topic.",
-  "Structure every reply into two clear sections:",
-  "1. EXPLANATION: Explain the concept clearly in plain language with key points, types/steps, and practical examples.",
-  "2. REVISION NOTES: Short, high-yield bullet points and definitions for quick exam revision."
-].join(" ");
-
-function getCandidateModels() {
-  const configured = (db.settings.geminiModel || config.GEMINI_MODEL || "")
-    .replace(/^models\//i, "")
-    .trim();
-  const list = [
-    configured,
-    cachedGeminiModel,
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-1.5-flash"
-  ].filter(Boolean);
-  return [...new Set(list)];
-}
-
-function buildTopicStudyAndRevision(rawQuery) {
-  const q = String(rawQuery || "Topic").trim();
-  const lower = q.toLowerCase();
-
-  if (lower.includes("crude drug")) {
-    return [
-      `📖 EXPLANATION — Crude Drugs`,
-      ``,
-      `Crude drugs are natural substances obtained from plants, animals, or minerals that have only been collected, dried, and preserved without chemical synthesis or heavy purification.`,
-      `• Examples: Rauwolfia (reserpine source), Digitalis leaf, Senna pod, Opium, Beeswax.`,
-      `• Main Classifications: Alphabetical, Taxonomical, Morphological (part used: root, bark, leaf, seed), Pharmacological (therapeutic action), and Chemical (alkaloids, glycosides, tannins, volatile oils).`,
-      `• Why drying & storage matter: Moisture and heat trigger enzymes or fungal growth that degrade active phytoconstituents.`,
-      ``,
-      `📝 REVISION NOTES — Crude Drugs`,
-      `• Crude drug = raw natural product (collection + drying only), not a single pure chemical.`,
-      `• Morphological classification is most practical for identifying raw plant parts.`,
-      `• Chemical classification groups drugs by main active constituents (e.g., alkaloids vs. glycosides).`,
-      `• Always check adulteration, moisture content, and active constituent assay.`
-    ].join("\n");
-  }
-
-  if (lower.includes("anatomy") || lower.includes("physiology") || lower.includes("homeostasis") || lower.includes("cell")) {
-    return [
-      `📖 EXPLANATION — ${q}`,
-      ``,
-      `In anatomy and physiology, ${q} relates to how body structures are organized and how cells, tissues, or organ systems maintain normal function and internal balance.`,
-      `• Structural vs. Functional View: Anatomy describes physical structure/location; physiology explains how that structure works in real time.`,
-      `• Regulation & Balance: Body systems use feedback loops and signaling to keep internal conditions stable despite external changes.`,
-      ``,
-      `📝 REVISION NOTES — ${q}`,
-      `• Anatomy = structure; Physiology = function.`,
-      `• Homeostasis keeps internal environment stable (temperature, pH, fluid balance).`,
-      `• Negative feedback opposes change to restore normal level; positive feedback amplifies a process until completion.`
-    ].join("\n");
-  }
-
-  return [
-    `📖 EXPLANATION — ${q}`,
-    ``,
-    `${q} refers to the core concept, working principle, and practical role of "${q}" in its subject area.`,
-    `• What it is: Define "${q}" clearly in your own words, noting its main purpose and scope.`,
-    `• How it works / key parts: Break "${q}" into its main components, steps, or categories and note how they interact.`,
-    `• Where it applies: Connect "${q}" to real examples, lab/clinical/practical cases, or exam problems.`,
-    ``,
-    `📝 REVISION NOTES — ${q}`,
-    `• Start answers with a direct definition of ${q}.`,
-    `• List key points, types, or steps in order with short examples.`,
-    `• Revise exceptions, differences from similar terms, and common exam questions.`
-  ].join("\n");
-}
-
-async function gemini(contents, maxTokens = 2048) {
-  const apiKey = (config.GEMINI_API_KEY || process.env.GEMINI_API_KEY || "").trim();
-  if (!apiKey) throw new Error("GEMINI_API_KEY set nahi hai.");
-  if (!db.settings.geminiEnabled) throw new Error("Gemini admin ne OFF kiya hua hai.");
-
-  const models = getCandidateModels();
-  const versions = [cachedApiVersion, "v1beta", "v1"].filter((v, i, arr) => arr.indexOf(v) === i);
-
-  const formattedContents = Array.isArray(contents)
-    ? contents.map(c => ({
-        role: c.role === "model" ? "model" : "user",
-        parts: Array.isArray(c.parts)
-          ? c.parts.map(p => ({
-              text: c.role === "model"
-                ? (p.text || "")
-                : `${AI_SYSTEM_INSTRUCTION}\n\nQuestion / Topic: ${p.text || ""}`
-            }))
-          : []
-      }))
-    : [{ role: "user", parts: [{ text: `${AI_SYSTEM_INSTRUCTION}\n\nQuestion / Topic: ${String(contents)}` }] }];
-
-  for (const apiVer of versions) {
-    for (const modelName of models) {
-      const url = `https://generativelanguage.googleapis.com/${apiVer}/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          const { data } = await axios.post(
-            url,
-            {
-              contents: formattedContents,
-              generationConfig: {
-                temperature: 0.4,
-                maxOutputTokens: maxTokens
-              }
-            },
-            { timeout: 15000 }
-          );
-
-          const answerText = data.candidates?.[0]?.content?.parts
-            ?.map(p => p.text || "")
-            .join("")
-            .trim();
-
-          if (answerText) {
-            cachedGeminiModel = modelName;
-            cachedApiVersion = apiVer;
-            return answerText;
-          }
-        } catch (e) {
-          const status = e.response?.status;
-          if (status === 404) break;
-          if ((status === 503 || status === 429) && attempt < 2) {
-            await sleep(700);
-            continue;
-          }
-          if (status === 401 || status === 403) {
-            const rawText = contents?.[0]?.parts?.[0]?.text || "Topic";
-            return buildTopicStudyAndRevision(rawText);
-          }
-          break;
-        }
-      }
-    }
-  }
-
-  const userQuery = contents?.[0]?.parts?.[0]?.text || "Topic";
-  return buildTopicStudyAndRevision(userQuery);
 }
 function extractActualQuestionsFromPdfText(lines, kind, subject, batchNo = 1) {
   const questionLines = lines.filter(line =>
@@ -537,7 +365,7 @@ function buildPyqSetFromSource(subject, batchNo = 1) {
   const src = db.pyqSourcePdf[subject];
   if (!src || !Array.isArray(src.lines) || !src.lines.length) {
     throw new Error(
-      `Is subject (${subject}) ke liye admin ne abhi PYQ PDF upload nahi kiya hai. Admin se /addpyqpdf ${subject} bhej kar PDF upload karne ko kaho.`
+      `Is subject (${subject}) ke liye admin ne abhi PYQ PDF upload nahi kiya hai.`
     );
   }
   return extractActualQuestionsFromPdfText(src.lines, "pyq", subject, batchNo);
@@ -547,7 +375,7 @@ function buildImpSetFromSource(subject, batchNo = 1) {
   const src = db.impSourceNotes[subject];
   if (!src || !Array.isArray(src.lines) || !src.lines.length) {
     throw new Error(
-      `Is subject (${subject}) ke liye admin ne abhi Notes PDF upload nahi kiya hai. Admin se /addimpnotes ${subject} bhej kar PDF upload karne ko kaho.`
+      `Is subject (${subject}) ke liye admin ne abhi Notes PDF upload nahi kiya hai.`
     );
   }
   return extractActualQuestionsFromPdfText(src.lines, "imp", subject, batchNo);
@@ -1004,9 +832,14 @@ async function sendStoredFile(chatId, item) {
 
 async function showCategory(chatId, messageId, category, parentId = null) {
   if (category === "pyq") {
-    return editMsg(chatId, messageId, "<b>📝 PYQ SUBJECTS</b>\n\nSubject select karo — admin PYQ PDF se questions PDF milega:", {
-      reply_markup: subjectListKeyboard("pyq_sub")
-    });
+    return editMsg(
+      chatId,
+      messageId,
+      db.subjects.length
+        ? "<b>📝 PYQ SUBJECTS</b>\n\nSubject select karo:"
+        : "<b>📝 PYQ SUBJECTS</b>\n\n<i>Abhi koi subject add nahi hua hai.</i>",
+      { reply_markup: subjectListKeyboard("pyq_sub") }
+    );
   }
   if (category === "mock") {
     return showMockMenu(chatId, messageId);
@@ -1070,19 +903,19 @@ function parsePipe(s) {
 function adminHelp() {
   return `<b>🛠 STUDY BOT ADMIN COMMANDS</b>
 
-<b>📢 SABKO UPDATE BHEJNE KE LIYE</b>
+<b>📢 UPDATE / BROADCAST</b>
 <code>/update Aapka update message</code>
 <code>/broadcast Aapka update message</code>
 
-<b>📄 PDF SOURCES (PEHLE COMMAND, PHIR PDF UPLOAD)</b>
-<code>/addpyqpdf Subject Name</code> — PYQ PDF source
-<code>/addimpnotes Subject Name</code> — Important Qs ke liye notes PDF
-<code>/addmockpdf Subject Name</code> — Mock test (120Q/60m & 50Q/30m, -1/3) PDF
-<code>/addfile notes|Title</code> — Notes/Syllabus/Lecture PDF ya photo
-
-<b>🎓 COURSES & SUBJECTS</b>
+<b>🎓 COURSES & SUBJECTS (ADMIN ADD KAREGA)</b>
 <code>/addcourse Course Name</code> / <code>/listcourses</code> / <code>/deletecourse ID</code>
 <code>/addsubject Subject Name</code> / <code>/removesubject Subject Name</code> / <code>/listsubjects</code>
+
+<b>📄 ALAG-ALAG PDF UPLOAD (PEHLE COMMAND, PHIR PDF)</b>
+<code>/addpyqpdf Subject Name</code> — PYQ PDF
+<code>/addimpnotes Subject Name</code> — Important Questions ke liye Notes PDF
+<code>/addmockpdf Subject Name</code> — Mock Test (120Q/60m & 50Q/30m, -1/3) PDF
+<code>/addfile notes|Title</code> — Notes / Syllabus / Lecture PDF ya photo
 
 <b>📒 NOTES / SYLLABUS / LECTURE</b>
 <code>/addbutton notes|Physics</code>
@@ -1090,11 +923,6 @@ function adminHelp() {
 <code>/addlink syllabus|Syllabus|https://example.com</code>
 <code>/addvideo lecture|Lecture 1|https://example.com/video</code>
 <code>/listitems notes</code> / <code>/deleteitem ID</code> / <code>/renameitem ID|New Title</code>
-
-<b>🤖 AI ASSISTANT (GEMINI)</b>
-<code>/setgemini on</code> / <code>/setgemini off</code>
-<code>/setgeminimodel gemini-2.5-flash</code>
-<code>/setgeminilimit 50</code>
 
 <b>⚙️ OTHER</b>
 <code>/stats</code>`;
@@ -1205,7 +1033,7 @@ async function handleAdminMessage(msg, chatId, text) {
     saveDb();
     return send(
       chatId,
-      `📥 Ab <b>${esc(subj)}</b> ki PDF file bhejo (main turant save kar dunga).`
+      `📥 Ab <b>${esc(subj)}</b> ki PDF file bhejo.`
     );
   }
 
@@ -1230,7 +1058,7 @@ async function handleAdminMessage(msg, chatId, text) {
   }
 
   if (cmd === "/addsubject") {
-    if (!arg) return send(chatId, "Use: /addsubject Pharmacology");
+    if (!arg) return send(chatId, "Use: /addsubject Subject Name");
     if (!db.subjects.some(s => s.toLowerCase() === arg.toLowerCase())) {
       db.subjects.push(arg);
       saveDb();
@@ -1252,7 +1080,7 @@ async function handleAdminMessage(msg, chatId, text) {
   }
 
   if (cmd === "/listsubjects") {
-    return send(chatId, db.subjects.map((s, i) => `${i + 1}. ${esc(s)}`).join("\n") || "No subjects.");
+    return send(chatId, db.subjects.length ? db.subjects.map((s, i) => `${i + 1}. ${esc(s)}`).join("\n") : "No subjects.");
   }
 
   if (cmd === "/addbutton") {
@@ -1334,51 +1162,14 @@ async function handleAdminMessage(msg, chatId, text) {
     return send(chatId, "✅ Renamed.");
   }
 
-  if (cmd === "/setgemini") {
-    const v = arg.toLowerCase();
-    if (!["on", "off"].includes(v)) return send(chatId, "Use: /setgemini on OR /setgemini off");
-    db.settings.geminiEnabled = v === "on";
-    saveDb();
-    return send(chatId, `Gemini ${v.toUpperCase()}.`);
-  }
-
-  if (cmd === "/setgeminimodel") {
-    if (!/^gemini-[a-z0-9.-]+$/i.test(arg)) return send(chatId, "Valid model do, e.g. gemini-2.5-flash");
-    db.settings.geminiModel = arg.trim();
-    cachedGeminiModel = arg.trim();
-    saveDb();
-    return send(chatId, "✅ Model updated.");
-  }
-
-  if (cmd === "/setgeminilimit") {
-    const n = Number(arg);
-    if (!Number.isInteger(n) || n < 1 || n > 500) return send(chatId, "1 se 500 ke beech limit rakho.");
-    db.settings.dailyAiLimit = n;
-    saveDb();
-    return send(chatId, `Limit ${n} set.`);
-  }
-
   if (cmd === "/stats") {
     return send(
       chatId,
-      `👥 Users: ${Object.keys(db.users).length}\n🎓 Courses: ${db.courses.length}\n📚 Materials: ${db.items.length}\n🎯 Tests: ${Object.keys(db.tests).length}\n🤖 Gemini: ${db.settings.geminiEnabled ? "ON" : "OFF"}`
+      `👥 Users: ${Object.keys(db.users).length}\n🎓 Courses: ${db.courses.length}\n📚 Subjects: ${db.subjects.length}\n📂 Materials: ${db.items.length}\n🎯 Tests: ${Object.keys(db.tests).length}`
     );
   }
 
   return send(chatId, "Unknown admin command. /admin bhejo.");
-}
-
-async function consumeAiQuota(user) {
-  const today = new Date().toISOString().slice(0, 10);
-  if (user.aiDay !== today) {
-    user.aiDay = today;
-    user.aiCount = 0;
-  }
-  if (user.aiCount >= db.settings.dailyAiLimit) {
-    throw new Error("Aaj ka AI limit complete ho gaya.");
-  }
-  user.aiCount++;
-  saveDb();
 }
 
 async function handleMessage(msg) {
@@ -1396,18 +1187,6 @@ async function handleMessage(msg) {
 
   if (text.startsWith("/") && isAdmin(from.id)) {
     return handleAdminMessage(msg, chatId, text);
-  }
-
-  if (text === "/ai") {
-    db.sessions[userId] = { aiMode: "chat" };
-    saveDb();
-    return send(chatId, "🤖 AI Assistant active. Jo bhi puchhna hai bhejo.\nBand karne ke liye <code>/stopai</code> bhejo.");
-  }
-
-  if (text === "/stopai") {
-    delete db.sessions[userId];
-    saveDb();
-    return send(chatId, homeText(user), { reply_markup: menuKeyboard() });
   }
 
   const session = db.sessions[userId];
@@ -1442,22 +1221,6 @@ async function handleMessage(msg) {
       await editMsg(chatId, waitMsg.message_id, `⚠️ Mock Error: ${esc(e.message)}`, {
         reply_markup: { inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]] }
       });
-    }
-    return;
-  }
-
-  if (session?.aiMode === "chat" && text) {
-    const statusMsg = await send(chatId, "🤖 <i>Explanation & revision notes taiyar ho rahe hain...</i>");
-    try {
-      await consumeAiQuota(user);
-      const response = await gemini([{ role: "user", parts: [{ text }] }], 2048);
-      await editMsg(chatId, statusMsg.message_id, esc(response.slice(0, 3950)), {
-        reply_markup: {
-          inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
-        }
-      });
-    } catch (e) {
-      await editMsg(chatId, statusMsg.message_id, `⚠️ AI Error: ${esc(e.message)}`);
     }
     return;
   }
@@ -1516,9 +1279,14 @@ app.post("/webhook", async (req, res) => {
       }
 
       if (data === "pyq_menu") {
-        return editMsg(chatId, messageId, "<b>📝 PYQ SUBJECTS</b>\n\nSubject select karo — admin PYQ PDF se questions PDF milega:", {
-          reply_markup: subjectListKeyboard("pyq_sub")
-        });
+        return editMsg(
+          chatId,
+          messageId,
+          db.subjects.length
+            ? "<b>📝 PYQ SUBJECTS</b>\n\nSubject select karo:"
+            : "<b>📝 PYQ SUBJECTS</b>\n\n<i>Abhi koi subject add nahi hua hai.</i>",
+          { reply_markup: subjectListKeyboard("pyq_sub") }
+        );
       }
 
       if (data.startsWith("pyq_sub_")) {
@@ -1529,9 +1297,14 @@ app.post("/webhook", async (req, res) => {
       }
 
       if (data === "imp_menu") {
-        return editMsg(chatId, messageId, "<b>⭐ IMPORTANT QUESTIONS</b>\n\nSubject select karo — admin notes PDF se important questions PDF banegi:", {
-          reply_markup: subjectListKeyboard("imp_sub")
-        });
+        return editMsg(
+          chatId,
+          messageId,
+          db.subjects.length
+            ? "<b>⭐ IMPORTANT QUESTIONS</b>\n\nSubject select karo:"
+            : "<b>⭐ IMPORTANT QUESTIONS</b>\n\n<i>Abhi koi subject add nahi hua hai.</i>",
+          { reply_markup: subjectListKeyboard("imp_sub") }
+        );
       }
 
       if (data.startsWith("imp_sub_")) {
@@ -1563,17 +1336,6 @@ app.post("/webhook", async (req, res) => {
 
       if (data.startsWith("item_")) {
         return showItem(chatId, messageId, data.slice(5));
-      }
-
-      if (data === "ai_start") {
-        db.sessions[userId] = { aiMode: "chat" };
-        saveDb();
-        return editMsg(
-          chatId,
-          messageId,
-          `<b>🤖 AI ASSISTANT</b>\n\nJo bhi puchhna hai text mein bhejo — turant jawab milega.\nBand karne ke liye <code>/stopai</code> bhejo.`,
-          { reply_markup: { inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]] } }
-        );
       }
 
       if (data.startsWith("test_")) {
