@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const PDFDocument = require("pdfkit");
 const FormData = require("form-data");
+const pdfParse = require("pdf-parse");
 const config = require("./config");
 
 const app = express();
@@ -13,6 +14,7 @@ const TOKEN = config.TELEGRAM_BOT_TOKEN;
 if (!TOKEN) throw new Error("TELEGRAM_BOT_TOKEN environment variable is missing.");
 
 const TG = `https://api.telegram.org/bot${TOKEN}`;
+const TG_FILE = `https://api.telegram.org/file/bot${TOKEN}`;
 const DB_PATH = path.join(__dirname, "study_db.json");
 const PDF_DIR = path.join(__dirname, "tmp_pdfs");
 
@@ -30,7 +32,7 @@ const CATEGORY_LABELS = {
   lecture: "🎥 Lecture"
 };
 
-const DEFAULT_PYQ_SUBJECTS = [
+const DEFAULT_SUBJECTS = [
   "Pharmaceutical Analysis & Organic Chemistry",
   "Human Anatomy & Physiology 1",
   "Pharmaceutics",
@@ -38,21 +40,23 @@ const DEFAULT_PYQ_SUBJECTS = [
   "Python",
   "Communication Skills"
 ];
-
 const db = {
   users: {},
   courses: [],
   items: [],
   tests: {},
-  pyqSubjects: [...DEFAULT_PYQ_SUBJECTS],
+  pyqSubjects: [...DEFAULT_SUBJECTS],
   pyqStore: {},
+  impSourceNotes: {},
+  impStore: {},
   settings: {
     geminiEnabled: true,
-    geminiModel: config.GEMINI_MODEL,
+    geminiModel: config.GEMINI_MODEL || "gemini-2.5-flash",
     dailyAiLimit: 50
   },
   sessions: {}
 };
+
 function loadDb() {
   try {
     if (fs.existsSync(DB_PATH)) {
@@ -65,18 +69,17 @@ function loadDb() {
       db.tests ||= {};
       db.pyqSubjects = Array.isArray(saved.pyqSubjects) && saved.pyqSubjects.length
         ? saved.pyqSubjects
-        : [...DEFAULT_PYQ_SUBJECTS];
+        : [...DEFAULT_SUBJECTS];
       db.pyqStore ||= {};
+      db.impSourceNotes ||= {};
+      db.impStore ||= {};
       db.sessions ||= {};
-
       db.settings = {
         geminiEnabled: true,
-        geminiModel: config.GEMINI_MODEL,
+        geminiModel: config.GEMINI_MODEL || "gemini-2.5-flash",
         dailyAiLimit: 50,
         ...(saved.settings || {})
       };
-
-      console.log("Database loaded successfully.");
     } else {
       saveDb();
     }
@@ -108,7 +111,7 @@ const uid = () =>
   `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 
 async function tg(method, payload) {
-  const { data } = await axios.post(`${TG}/${method}`, payload, { timeout: 45000 });
+  const { data } = await axios.post(`${TG}/${method}`, payload, { timeout: 60000 });
   if (!data.ok) {
     throw new Error(data.description || `Telegram ${method} failed`);
   }
@@ -135,7 +138,11 @@ async function editMsg(chatId, messageId, text, extra = {}) {
     });
   } catch (e) {
     if (String(e.message || "").includes("message is not modified")) return null;
-    return send(chatId, text, extra);
+    try {
+      return await send(chatId, text, extra);
+    } catch (_) {
+      return null;
+    }
   }
 }
 
@@ -175,22 +182,49 @@ function categoryOf(value) {
   return CATEGORIES.includes(v) ? v : null;
 }
 
-function buildPyqPdfFile(subject, pyqContent) {
+function matchSubjectName(rawName) {
+  const q = String(rawName || "").trim().toLowerCase();
+  if (!q) return null;
+  return db.pyqSubjects.find(s => s.toLowerCase() === q)
+    || db.pyqSubjects.find(s => s.toLowerCase().includes(q))
+    || String(rawName || "").trim();
+}
+async function extractTextFromTelegramPdf(fileId) {
+  const fileInfo = await tg("getFile", { file_id: fileId });
+  if (!fileInfo?.file_path) {
+    throw new Error("Telegram file_path nahi mila.");
+  }
+
+  const fileUrl = `${TG_FILE}/${fileInfo.file_path}`;
+  const resp = await axios.get(fileUrl, {
+    responseType: "arraybuffer",
+    timeout: 60000
+  });
+
+  const parsed = await pdfParse(Buffer.from(resp.data));
+  const cleanText = String(parsed.text || "").replace(/\s+/g, " ").trim();
+  if (!cleanText || cleanText.length < 20) {
+    throw new Error("Is PDF se text extract nahi ho paya (scanned image PDF ho sakta hai).");
+  }
+  return cleanText.slice(0, 22000);
+}
+
+function buildStudyPdfFile(docTitle, subject, contentText) {
   return new Promise((resolve, reject) => {
-    const safeName = subject.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 30);
-    const filePath = path.join(PDF_DIR, `PYQ_${safeName}_${uid()}.pdf`);
+    const safeName = subject.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 25);
+    const filePath = path.join(PDF_DIR, `${safeName}_${uid()}.pdf`);
     const doc = new PDFDocument({ margin: 45, size: "A4" });
     const stream = fs.createWriteStream(filePath);
 
     doc.pipe(stream);
-    doc.fontSize(16).fillColor("#0f172a").text("PREVIOUS YEAR QUESTIONS (PYQ)", { align: "center" });
+    doc.fontSize(15).fillColor("#0f172a").text(docTitle, { align: "center" });
     doc.moveDown(0.3);
-    doc.fontSize(12).fillColor("#1d4ed8").text(`Subject: ${subject}`, { align: "center" });
+    doc.fontSize(11.5).fillColor("#1d4ed8").text(`Subject: ${subject}`, { align: "center" });
     doc.moveDown(0.5);
     doc.moveTo(45, doc.y).lineTo(550, doc.y).strokeColor("#cbd5e1").stroke();
     doc.moveDown(0.8);
 
-    doc.fontSize(10.5).fillColor("#1e293b").text(pyqContent, {
+    doc.fontSize(10.5).fillColor("#1e293b").text(String(contentText || ""), {
       align: "left",
       lineGap: 4
     });
@@ -217,9 +251,11 @@ async function sendLocalPdfAndCleanup(chatId, filePath, caption, extra = {}) {
 
     const { data } = await axios.post(`${TG}/sendDocument`, form, {
       headers: form.getHeaders(),
-      timeout: 45000
+      timeout: 60000
     });
-    if (!data.ok) throw new Error(data.description || "sendDocument failed");
+    if (!data.ok) {
+      throw new Error(data.description || "sendDocument failed");
+    }
     return data.result;
   } finally {
     try {
@@ -250,6 +286,7 @@ function homeText(user) {
     ``,
     `📌 <b>Highlights</b>`,
     `• <b>Notes:</b> Blue button`,
+    `• <b>Important Questions:</b> Admin notes PDF se`,
     `• <b>Other Sections:</b> Green buttons`,
     `• <b>Mock Test:</b> Full (120Q/60m) & Unit (50Q/30m), -1/3`,
     `• <b>PYQ:</b> Subject-wise instant PDF`,
@@ -264,8 +301,8 @@ function menuKeyboard() {
     inline_keyboard: [
       [
         { text: "📒 Notes", callback_data: "cat_notes", style: "primary" }
-       ],
-       [
+      ],
+      [
         { text: "⭐ Important Questions", callback_data: "imp_menu", style: "success" },
         { text: "📚 Syllabus", callback_data: "cat_syllabus", style: "success" }
       ],
@@ -281,189 +318,29 @@ function menuKeyboard() {
   };
 }
 
-function pyqSubjectsKeyboard() {
+function subjectListKeyboard(prefix) {
   const rows = db.pyqSubjects.map((subj, idx) => [{
     text: `📄 ${subj}`.slice(0, 60),
-    callback_data: `pyq_sub_${idx}`,
+    callback_data: `${prefix}_${idx}`,
     style: "success"
   }]);
-
   rows.push([{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]);
   return { inline_keyboard: rows };
 }
-function addItem({ category, parentId = null, title, type, url = "", fileId = "", fileName = "" }) {
-  if (!categoryOf(category)) {
-    throw new Error("Invalid category.");
-  }
+async function gemini(contents, maxTokens = 8192) {
+  const apiKey = config.GEMINI_API_KEY || process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error("GEMINI_API_KEY set nahi hai.");
+  if (!db.settings.geminiEnabled) throw new Error("Gemini admin ne OFF kiya hua hai.");
 
-  const item = {
-    id: uid(),
-    category,
-    parentId,
-    title,
-    type,
-    url,
-    fileId,
-    fileName,
-    createdAt: Date.now()
-  };
-
-  db.items.push(item);
-  saveDb();
-  return item;
-}
-
-function getItem(id) {
-  return db.items.find(x => x.id === id);
-}
-
-function getChildren(category, parentId = null) {
-  return db.items.filter(
-    x => x.category === category && (x.parentId || null) === (parentId || null)
-  );
-}
-
-function folderKeyboard(category, parentId = null) {
-  const children = getChildren(category, parentId);
-  const btnStyle = category === "notes" ? "primary" : "success";
-
-  const rows = children.map(item => [{
-    text: `${
-      item.type === "folder" ? "📁" :
-      item.type === "link" ? "🔗" :
-      item.type === "video" ? "▶️" : "📄"
-    } ${item.title}`.slice(0, 60),
-    callback_data: `item_${item.id}`,
-    style: btnStyle
-  }]);
-
-  if (parentId) {
-    const parentItem = getItem(parentId);
-    const backCb = parentItem?.parentId ? `item_${parentItem.parentId}` : `cat_${category}`;
-    rows.push([
-      { text: "⬅️ Back", callback_data: backCb, style: "success" },
-      { text: "🏠 Main Menu", callback_data: "home", style: "success" }
-    ]);
-  } else {
-    rows.push([{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]);
-  }
-
-  return { inline_keyboard: rows };
-}
-
-async function sendStoredFile(chatId, item) {
-  if (!item.fileId) {
-    return send(chatId, "File reference nahi mila. Admin se dobara upload karne ko kaho.");
-  }
-
-  const caption = `📚 <b>${esc(item.title)}</b>`;
-  if (item.type === "photo") {
-    return tg("sendPhoto", { chat_id: chatId, photo: item.fileId, caption, parse_mode: "HTML" });
-  }
-  return tg("sendDocument", { chat_id: chatId, document: item.fileId, caption, parse_mode: "HTML" });
-}
-
-async function showCategory(chatId, messageId, category, parentId = null) {
-  if (category === "pyq") {
-    return editMsg(chatId, messageId, "<b>📝 PYQ SUBJECTS</b>\n\nSubject select karo — turant PDF milega:", {
-      reply_markup: pyqSubjectsKeyboard()
-    });
-  }
-  if (category === "mock") {
-    return showMockMenu(chatId, messageId);
-  }
-
-  const title = parentId ? (getItem(parentId)?.title || "Material") : CATEGORY_LABELS[category];
-  const children = getChildren(category, parentId);
-
-  const body = !children.length
-    ? [
-        `╔══════════════════════╗`,
-        `  <b>${esc(title)}</b>`,
-        `╚══════════════════════╝`,
-        ``,
-        `📭 <i>Abhi yahan content available nahi hai.</i>`,
-        `──────────────────────`
-      ].join("\n")
-    : [
-        `╔══════════════════════╗`,
-        `  <b>${esc(title)}</b>`,
-        `╚══════════════════════╝`,
-        ``,
-        `📂 Total items: <b>${children.length}</b>`,
-        `Apna material select karo:`,
-        `──────────────────────`
-      ].join("\n");
-
-  return editMsg(chatId, messageId, body, { reply_markup: folderKeyboard(category, parentId) });
-}
-
-async function showItem(chatId, messageId, itemId) {
-  const item = getItem(itemId);
-  if (!item) {
-    return editMsg(chatId, messageId, "⚠️ Yeh item nahi mila.", {
-      reply_markup: { inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]] }
-    });
-  }
-
-  if (item.type === "folder") {
-    return showCategory(chatId, messageId, item.category, item.id);
-  }
-
-  const backCb = item.parentId ? `item_${item.parentId}` : `cat_${item.category}`;
-
-  if (item.type === "link" || item.type === "video") {
-    return editMsg(
-      chatId,
-      messageId,
-      `<b>${esc(item.title)}</b>\n\nLink open karne ke liye neeche tap karo.`,
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "▶️ Open", url: item.url, style: "success" }],
-            [
-              { text: "⬅️ Back", callback_data: backCb, style: "success" },
-              { text: "🏠 Main Menu", callback_data: "home", style: "success" }
-            ]
-          ]
-        }
-      }
-    );
-  }
-
-  if (item.type === "file" || item.type === "photo") {
-    await deleteMsg(chatId, messageId);
-    await sendStoredFile(chatId, item);
-    return send(chatId, "✅ File bhej di gayi hai.\n⬅️ Wapas jaane ke liye button dabao:", {
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: "⬅️ Back", callback_data: backCb, style: "success" },
-            { text: "🏠 Main Menu", callback_data: "home", style: "success" }
-          ]
-        ]
-      }
-    });
-  }
-}
-async function gemini(contents, maxTokens = 4096) {
-  if (!config.GEMINI_API_KEY) {
-    throw new Error("GEMINI_API_KEY missing hai.");
-  }
-
-  if (!db.settings.geminiEnabled) {
-    throw new Error("Gemini admin ne OFF kiya hua hai.");
-  }
-
-  const model = db.settings.geminiModel || config.GEMINI_MODEL;
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(config.GEMINI_API_KEY)}`;
+  const model = db.settings.geminiModel || config.GEMINI_MODEL || "gemini-2.5-flash";
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const { data } = await axios.post(
     url,
     {
       contents,
       generationConfig: {
-        temperature: 0.4,
+        temperature: 0.35,
         maxOutputTokens: maxTokens
       }
     },
@@ -477,96 +354,180 @@ async function gemini(contents, maxTokens = 4096) {
 
   if (!answerText) {
     const reason = data.promptFeedback?.blockReason;
-    throw new Error(reason ? `Gemini request blocked: ${reason}` : "Gemini se valid response nahi mila.");
+    throw new Error(reason ? `Gemini blocked: ${reason}` : "Gemini se response nahi mila.");
+  }
+  return answerText;
+}
+
+async function generateImportantFromNotes(subject, batchNo = 1) {
+  const notesSource = db.impSourceNotes[subject];
+  if (!notesSource || !notesSource.text) {
+    throw new Error(
+      `Is subject (${subject}) ke liye admin ne abhi koi Notes PDF upload nahi kiya hai. Admin se notes PDF par reply karke /addimpnotes ${subject} bhejne ko kaho.`
+    );
   }
 
-  return answerText;
+  const prompt = [
+    `Based STRICTLY on the provided study notes below for subject "${subject}" (Set #${batchNo}), extract and write 10-12 high-priority EXAM IMPORTANT QUESTIONS.`,
+    `Do not invent outside syllabus topics; focus on key definitions, mechanisms, classifications, differences, and exam questions present in these notes.`,
+    `Include clear questions and concise exam answers.`,
+    ``,
+    `--- SUBJECT NOTES CONTENT ---`,
+    notesSource.text.slice(0, 18000)
+  ].join("\n");
+
+  return gemini([{ role: "user", parts: [{ text: prompt }] }], 8192);
 }
 
 async function generateSubjectPyqText(subject, batchNo = 1) {
   const prompt = [
-    `Generate 12 important exam Previous Year Questions (PYQ) for subject "${subject}" (Set #${batchNo}).`,
-    `Include clear questions, options A-D or concise exam points, and answers with brief explanations.`,
-    `Format cleanly for a PDF study sheet.`
+    `Generate 10 important Previous Year Questions (PYQ) for subject "${subject}" (Set #${batchNo}).`,
+    `Write clear questions with options A-D (or short exam answer) and correct answer + brief explanation at the end.`
   ].join("\n");
 
-  return gemini([{ role: "user", parts: [{ text: prompt }] }], 4096);
+  return gemini([{ role: "user", parts: [{ text: prompt }] }], 8192);
 }
 
-async function prepareNextPyqInStore(subject) {
-  const current = db.pyqStore[subject] || { batch: 1, content: "" };
-  const nextBatch = (current.batch || 1) + 1;
-  const freshText = await generateSubjectPyqText(subject, nextBatch);
-  db.pyqStore[subject] = {
-    batch: nextBatch,
-    content: freshText,
-    updatedAt: Date.now()
-  };
-  saveDb();
-}
-
-async function deliverSubjectPyqPdf(chatId, messageId, subject) {
-  await editMsg(chatId, messageId, `⏳ <b>${esc(subject)}</b> PYQ PDF taiyar ho raha hai...`);
-
-  let entry = db.pyqStore[subject];
-  if (!entry || !entry.content) {
-    const batchNo = entry?.batch || 1;
-    const content = await generateSubjectPyqText(subject, batchNo);
-    entry = { batch: batchNo, content, updatedAt: Date.now() };
+async function prepareNextStore(kind, subject) {
+  if (kind === "imp") {
+    const cur = db.impStore[subject] || { batch: 1, content: "" };
+    const nextBatch = (cur.batch || 1) + 1;
+    const content = await generateImportantFromNotes(subject, nextBatch);
+    db.impStore[subject] = { batch: nextBatch, content, updatedAt: Date.now() };
+    saveDb();
+    return;
   }
 
-  const pdfPath = await buildPyqPdfFile(subject, entry.content);
-
-  // Consume & delete current PYQ set so next access gets fresh/rotated content
-  const nextBatchNum = (entry.batch || 1) + 1;
-  delete db.pyqStore[subject];
-  db.pyqStore[subject] = { batch: nextBatchNum, content: "", updatedAt: Date.now() };
+  const cur = db.pyqStore[subject] || { batch: 1, content: "" };
+  const nextBatch = (cur.batch || 1) + 1;
+  const content = await generateSubjectPyqText(subject, nextBatch);
+  db.pyqStore[subject] = { batch: nextBatch, content, updatedAt: Date.now() };
   saveDb();
+}
 
+async function deliverSubjectPdf(kind, chatId, messageId, subject) {
+  const isImp = kind === "imp";
+  const label = isImp ? "Important Questions" : "PYQ";
+  const pdfHeading = isImp ? "IMPORTANT EXAM QUESTIONS (FROM NOTES)" : "PREVIOUS YEAR QUESTIONS (PYQ)";
+  const store = isImp ? db.impStore : db.pyqStore;
   const subIdx = db.pyqSubjects.indexOf(subject);
-  await sendLocalPdfAndCleanup(
-    chatId,
-    pdfPath,
-    `📄 <b>${esc(subject)}</b> — PYQ PDF (Set #${entry.batch || 1})\n<i>View/download ke baad yeh set rotate ho gaya hai.</i>`,
-    {
-      reply_markup: {
-        inline_keyboard: [
-          subIdx >= 0 ? [{ text: "🔄 Naya PYQ Set Lo", callback_data: `pyq_sub_${subIdx}`, style: "success" }] : [],
-          [{ text: "📚 Aur Subjects", callback_data: "pyq_menu", style: "success" }],
-          [{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]
-        ].filter(r => r.length > 0)
-      }
-    }
-  );
 
-  prepareNextPyqInStore(subject).catch(() => {});
+  await editMsg(chatId, messageId, `⏳ <b>${esc(subject)}</b> ${label} PDF taiyar ho raha hai...`);
+
+  try {
+    let entry = store[subject];
+    if (!entry || !entry.content) {
+      const batchNo = entry?.batch || 1;
+      const content = isImp
+        ? await generateImportantFromNotes(subject, batchNo)
+        : await generateSubjectPyqText(subject, batchNo);
+      entry = { batch: batchNo, content, updatedAt: Date.now() };
+    }
+
+    const pdfPath = await buildStudyPdfFile(pdfHeading, subject, entry.content);
+
+    // Delete/consume current set and advance batch counter
+    const nextBatchNum = (entry.batch || 1) + 1;
+    delete store[subject];
+    store[subject] = { batch: nextBatchNum, content: "", updatedAt: Date.now() };
+    saveDb();
+
+    await deleteMsg(chatId, messageId);
+    await sendLocalPdfAndCleanup(
+      chatId,
+      pdfPath,
+      `📄 <b>${esc(subject)}</b> — ${label} PDF (Set #${entry.batch || 1})\n<i>Download/view ke baad yeh set rotate/delete ho gaya hai.</i>`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            subIdx >= 0 ? [{
+              text: `🔄 Naya ${label} Set`,
+              callback_data: `${isImp ? "imp_sub_" : "pyq_sub_"}${subIdx}`,
+              style: "success"
+            }] : [],
+            [{
+              text: "📚 Aur Subjects",
+              callback_data: isImp ? "imp_menu" : "pyq_menu",
+              style: "success"
+            }],
+            [{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]
+          ].filter(r => r.length > 0)
+        }
+      }
+    );
+
+    prepareNextStore(kind, subject).catch(() => {});
+  } catch (e) {
+    await editMsg(
+      chatId,
+      messageId,
+      `⚠️ ${label} Error: ${esc(e.message)}`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            subIdx >= 0 ? [{
+              text: "🔁 Dobara Try Karo",
+              callback_data: `${isImp ? "imp_sub_" : "pyq_sub_"}${subIdx}`,
+              style: "success"
+            }] : [],
+            [{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]
+          ].filter(r => r.length > 0)
+        }
+      }
+    );
+  }
 }
 const MOCK_CONFIG = {
   full: { label: "Full Course Mock Test", totalQuestions: 120, minutes: 60 },
   unit: { label: "Unit Mock Test", totalQuestions: 50, minutes: 30 }
 };
 
-function normalizeQuestionList(rawQuestions, targetCount, topic) {
+function extractJsonArray(rawText) {
+  const cleaned = String(rawText || "")
+    .replace(/```json\s*/gi, "")
+    .replace(/```\s*/gi, "")
+    .trim();
+
+  try {
+    const direct = JSON.parse(cleaned);
+    if (Array.isArray(direct)) return direct;
+  } catch (_) {}
+
+  const start = cleaned.indexOf("[");
+  const end = cleaned.lastIndexOf("]");
+  if (start >= 0 && end > start) {
+    const slice = cleaned.slice(start, end + 1);
+    const arr = JSON.parse(slice);
+    if (Array.isArray(arr)) return arr;
+  }
+
+  throw new Error("Mock questions JSON parse nahi ho paya.");
+}
+
+function normalizeQuestionList(rawQuestions, targetCount) {
   const base = Array.isArray(rawQuestions) ? rawQuestions.filter(q =>
     q &&
     q.question &&
     Array.isArray(q.options) &&
-    q.options.length === 4 &&
+    q.options.length >= 2 &&
     ["A", "B", "C", "D"].includes(String(q.correct || "").toUpperCase())
   ) : [];
 
   if (!base.length) {
-    throw new Error("Mock questions generate nahi ho paye.");
+    throw new Error("Valid MCQ questions generate nahi hue.");
   }
 
   const out = [];
   for (let i = 0; i < targetCount; i++) {
     const src = base[i % base.length];
+    const opts = src.options.slice(0, 4).map(String);
+    while (opts.length < 4) opts.push(`Option ${"ABCD"[opts.length]}`);
+
     out.push({
       question: i < base.length
         ? String(src.question).trim()
-        : `${String(src.question).trim()} (Set ${Math.floor(i / base.length) + 1})`,
-      options: src.options.map(String),
+        : `${String(src.question).trim()} (Q${i + 1})`,
+      options: opts,
       correct: String(src.correct).toUpperCase(),
       explanation: String(src.explanation || "").trim()
     });
@@ -576,19 +537,18 @@ function normalizeQuestionList(rawQuestions, targetCount, topic) {
 
 async function generateMockSet(mode, title, topic) {
   const cfg = MOCK_CONFIG[mode] || MOCK_CONFIG.unit;
-  const seedBatchSize = mode === "full" ? 20 : 12;
+  const seedBatchSize = mode === "full" ? 12 : 8;
 
   const prompt = [
-    `Create ${seedBatchSize} multiple choice questions for "${topic}" (${cfg.label}).`,
-    `Return ONLY valid JSON array:`,
-    `[{"question":"...","options":["Opt A","Opt B","Opt C","Opt D"],"correct":"A","explanation":"..."}]`,
-    `Rules: "correct" must be A, B, C, or D. Do not include markdown fences.`
+    `Generate ${seedBatchSize} concise MCQ questions on "${topic}" for ${cfg.label}.`,
+    `Return ONLY a JSON array without markdown:`,
+    `[{"question":"Short question?","options":["A","B","C","D"],"correct":"A","explanation":"Short note"}]`,
+    `Keep each question and option crisp and under 120 chars.`
   ].join("\n");
 
-  const raw = await gemini([{ role: "user", parts: [{ text: prompt }] }], 4096);
-  const cleaned = raw.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
-  const parsed = JSON.parse(cleaned);
-  const questions = normalizeQuestionList(parsed, cfg.totalQuestions, topic);
+  const raw = await gemini([{ role: "user", parts: [{ text: prompt }] }], 8192);
+  const parsed = extractJsonArray(raw);
+  const questions = normalizeQuestionList(parsed, cfg.totalQuestions);
 
   const id = uid();
   db.tests[id] = {
@@ -739,9 +699,119 @@ async function finishTest(chatId, userId, messageId = null) {
   if (messageId) return editMsg(chatId, messageId, text, { reply_markup: kb });
   return send(chatId, text, { reply_markup: kb });
 }
+function addItem({ category, parentId = null, title, type, url = "", fileId = "", fileName = "" }) {
+  if (!categoryOf(category)) throw new Error("Invalid category.");
+  const item = { id: uid(), category, parentId, title, type, url, fileId, fileName, createdAt: Date.now() };
+  db.items.push(item);
+  saveDb();
+  return item;
+}
+
+function getItem(id) {
+  return db.items.find(x => x.id === id);
+}
+
+function getChildren(category, parentId = null) {
+  return db.items.filter(x => x.category === category && (x.parentId || null) === (parentId || null));
+}
+
+function folderKeyboard(category, parentId = null) {
+  const children = getChildren(category, parentId);
+  const btnStyle = category === "notes" ? "primary" : "success";
+
+  const rows = children.map(item => [{
+    text: `${
+      item.type === "folder" ? "📁" :
+      item.type === "link" ? "🔗" :
+      item.type === "video" ? "▶️" : "📄"
+    } ${item.title}`.slice(0, 60),
+    callback_data: `item_${item.id}`,
+    style: btnStyle
+  }]);
+
+  if (parentId) {
+    const p = getItem(parentId);
+    rows.push([
+      { text: "⬅️ Back", callback_data: p?.parentId ? `item_${p.parentId}` : `cat_${category}`, style: "success" },
+      { text: "🏠 Main Menu", callback_data: "home", style: "success" }
+    ]);
+  } else {
+    rows.push([{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]);
+  }
+
+  return { inline_keyboard: rows };
+}
+
+async function sendStoredFile(chatId, item) {
+  if (!item.fileId) {
+    return send(chatId, "File reference nahi mila.");
+  }
+  const caption = `📚 <b>${esc(item.title)}</b>`;
+  if (item.type === "photo") {
+    return tg("sendPhoto", { chat_id: chatId, photo: item.fileId, caption, parse_mode: "HTML" });
+  }
+  return tg("sendDocument", { chat_id: chatId, document: item.fileId, caption, parse_mode: "HTML" });
+}
+
+async function showCategory(chatId, messageId, category, parentId = null) {
+  if (category === "pyq") {
+    return editMsg(chatId, messageId, "<b>📝 PYQ SUBJECTS</b>\n\nSubject select karo — turant PDF milega:", {
+      reply_markup: subjectListKeyboard("pyq_sub")
+    });
+  }
+  if (category === "mock") {
+    return showMockMenu(chatId, messageId);
+  }
+
+  const title = parentId ? (getItem(parentId)?.title || "Material") : CATEGORY_LABELS[category];
+  const children = getChildren(category, parentId);
+
+  const body = !children.length
+    ? `<b>${esc(title)}</b>\n\n<i>Abhi yahan content available nahi hai.</i>`
+    : `<b>${esc(title)}</b>\n\n📂 Total items: <b>${children.length}</b>\nMaterial select karo:`;
+
+  return editMsg(chatId, messageId, body, { reply_markup: folderKeyboard(category, parentId) });
+}
+
+async function showItem(chatId, messageId, itemId) {
+  const item = getItem(itemId);
+  if (!item) return editMsg(chatId, messageId, "⚠️ Yeh item nahi mila.");
+  if (item.type === "folder") return showCategory(chatId, messageId, item.category, item.id);
+
+  const backCb = item.parentId ? `item_${item.parentId}` : `cat_${item.category}`;
+
+  if (item.type === "link" || item.type === "video") {
+    return editMsg(chatId, messageId, `<b>${esc(item.title)}</b>\n\nLink open karo:`, {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "▶️ Open", url: item.url, style: "success" }],
+          [
+            { text: "⬅️ Back", callback_data: backCb, style: "success" },
+            { text: "🏠 Main Menu", callback_data: "home", style: "success" }
+          ]
+        ]
+      }
+    });
+  }
+
+  if (item.type === "file" || item.type === "photo") {
+    await deleteMsg(chatId, messageId);
+    await sendStoredFile(chatId, item);
+    return send(chatId, "✅ File bhej di gayi hai.", {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "⬅️ Back", callback_data: backCb, style: "success" },
+            { text: "🏠 Main Menu", callback_data: "home", style: "success" }
+          ]
+        ]
+      }
+    });
+  }
+}
 function parseCommand(text) {
-  const firstSpace = text.indexOf(" ");
-  return firstSpace < 0 ? [text, ""] : [text.slice(0, firstSpace), text.slice(firstSpace + 1).trim()];
+  const i = text.indexOf(" ");
+  return i < 0 ? [text, ""] : [text.slice(0, i), text.slice(i + 1).trim()];
 }
 
 function parsePipe(s) {
@@ -771,12 +841,14 @@ async function replyLong(chatId, text, extra = {}) {
 function adminHelp() {
   return `<b>🛠 STUDY BOT ADMIN COMMANDS</b>
 
-<b>🎓 COURSE MANAGEMENT</b>
+<b>⭐ IMPORTANT QUESTIONS (FROM ADMIN NOTES PDF)</b>
+Notes PDF par reply karke:
+<code>/addimpnotes Subject Name</code>
+
+<b>🎓 COURSE & SUBJECT MANAGEMENT</b>
 <code>/addcourse Course Name</code>
 <code>/listcourses</code>
 <code>/deletecourse COURSE_ID</code>
-
-<b>📚 PYQ SUBJECT MANAGEMENT</b>
 <code>/addsubject Subject Name</code>
 <code>/removesubject Subject Name</code>
 <code>/listsubjects</code>
@@ -788,133 +860,144 @@ function adminHelp() {
 <code>/addbutton lecture|Chemistry</code>
 <code>/addsub ITEM_ID|Chapter 1</code>
 <code>/addfile notes|Physics Notes</code>
-<code>/addlink syllabus|Syllabus|[https://example.com](https://example.com)</code>
-<code>/addvideo lecture|Lecture 1|[https://example.com/video](https://example.com/video)</code>
-<code>/addpyq pyq|2025 Paper|[https://example.com](https://example.com)</code>
+<code>/addlink syllabus|Syllabus|https://example.com</code>
+<code>/addvideo lecture|Lecture 1|https://example.com/video</code>
+<code>/addpyq pyq|2025 Paper|https://example.com</code>
 <code>/listitems notes</code>
 <code>/deleteitem ITEM_ID</code>
 <code>/renameitem ITEM_ID|New title</code>
 
 <b>🎯 MOCK TEST (120Q/60m FULL & 50Q/30m UNIT, -1/3)</b>
-<code>/genmock full|Full Course Title|Topic</code>
-<code>/genmock unit|Unit Test Title|Topic</code>
+<code>/genmock full|Full Title|Topic</code>
+<code>/genmock unit|Unit Title|Topic</code>
 <code>/addtest Test title|30</code>
 <code>/addquestion TEST_ID|Question|A|B|C|D|A|Explanation</code>
 <code>/listtests</code>
 
 <b>🤖 GOOGLE GEMINI AI</b>
-<code>/setgemini on</code>
-<code>/setgemini off</code>
+<code>/setgemini on</code> / <code>/setgemini off</code>
 <code>/setgeminimodel gemini-2.5-flash</code>
 <code>/setgeminilimit 50</code>
 <code>/geminigenerate Topic|Count</code>
 
 <b>⚙️ OTHER COMMANDS</b>
-<code>/stats</code>
-<code>/broadcast Your message</code>`;
+<code>/stats</code> / <code>/broadcast Your message</code>`;
 }
 async function handleAdminMessage(msg, chatId, text) {
   const [cmdRaw, arg] = parseCommand(text);
   const cmd = cmdRaw.split("@")[0].toLowerCase();
 
-  if (cmd === "/admin") {
-    return send(chatId, adminHelp());
+  if (cmd === "/admin") return send(chatId, adminHelp());
+
+  // ATTACH NOTES PDF FOR IMPORTANT QUESTIONS GENERATION
+  if (cmd === "/addimpnotes") {
+    const subj = matchSubjectName(arg);
+    const replied = msg.reply_to_message;
+    const doc = replied?.document;
+
+    if (!subj || !doc || doc.mime_type !== "application/pdf") {
+      return send(
+        chatId,
+        "PDF file par reply karke bhejo:\n<code>/addimpnotes Subject Name</code>"
+      );
+    }
+
+    const wait = await send(chatId, `⏳ <b>${esc(subj)}</b> notes PDF padh raha hoon...`);
+    try {
+      const extractedText = await extractTextFromTelegramPdf(doc.file_id);
+      if (!db.pyqSubjects.includes(subj)) {
+        db.pyqSubjects.push(subj);
+      }
+      db.impSourceNotes[subj] = {
+        text: extractedText,
+        fileName: doc.file_name || "notes.pdf",
+        updatedAt: Date.now()
+      };
+      delete db.impStore[subj];
+      saveDb();
+
+      await editMsg(
+        chatId,
+        wait.message_id,
+        `✅ <b>${esc(subj)}</b> notes save ho gaye (${extractedText.length} chars).\nAb user Important Questions kholega toh isi notes PDF se important questions banenge.`
+      );
+    } catch (e) {
+      await editMsg(chatId, wait.message_id, `⚠️ Notes PDF Error: ${esc(e.message)}`);
+    }
+    return;
   }
 
-  // ADD COURSE
+  // COURSES
   if (cmd === "/addcourse") {
-    if (!arg) return send(chatId, "Use: /addcourse B.Pharm Semester 1");
-    const course = { id: uid(), name: arg, createdAt: Date.now() };
-    db.courses.push(course);
+    if (!arg) return send(chatId, "Use: /addcourse B.Pharm Sem 1");
+    const c = { id: uid(), name: arg, createdAt: Date.now() };
+    db.courses.push(c);
     saveDb();
-    return send(chatId, `✅ Course added: <b>${esc(course.name)}</b>\nID: <code>${course.id}</code>`);
+    return send(chatId, `✅ Course added: <b>${esc(c.name)}</b> (<code>${c.id}</code>)`);
   }
 
-  // LIST COURSES
   if (cmd === "/listcourses") {
-    return send(
-      chatId,
-      db.courses.length
-        ? db.courses.map(c => `🎓 ${esc(c.name)} | <code>${c.id}</code>`).join("\n")
-        : "Koi course add nahi hai."
-    );
+    return send(chatId, db.courses.length ? db.courses.map(c => `🎓 ${esc(c.name)} | <code>${c.id}</code>`).join("\n") : "No courses.");
   }
 
-  // DELETE COURSE
   if (cmd === "/deletecourse") {
-    const id = arg.trim();
     const before = db.courses.length;
-    db.courses = db.courses.filter(c => c.id !== id);
+    db.courses = db.courses.filter(c => c.id !== arg.trim());
     if (db.courses.length === before) return send(chatId, "Course ID nahi mila.");
     saveDb();
-    return send(chatId, "🗑️ Course delete ho gaya.");
+    return send(chatId, "🗑️ Course deleted.");
   }
 
-  // ADD PYQ SUBJECT
+  // SUBJECTS
   if (cmd === "/addsubject") {
     if (!arg) return send(chatId, "Use: /addsubject Pharmacology");
-    const exists = db.pyqSubjects.some(s => s.toLowerCase() === arg.toLowerCase());
-    if (!exists) {
+    if (!db.pyqSubjects.some(s => s.toLowerCase() === arg.toLowerCase())) {
       db.pyqSubjects.push(arg);
       saveDb();
     }
     return send(chatId, `✅ Subject added: <b>${esc(arg)}</b>`);
   }
 
-  // REMOVE PYQ SUBJECT
   if (cmd === "/removesubject") {
-    if (!arg) return send(chatId, "Use: /removesubject Pharmacology");
     const target = db.pyqSubjects.find(s => s.toLowerCase() === arg.toLowerCase());
-    if (!target) return send(chatId, "Subject list mein nahi mila.");
+    if (!target) return send(chatId, "Subject nahi mila.");
     db.pyqSubjects = db.pyqSubjects.filter(s => s !== target);
     delete db.pyqStore[target];
+    delete db.impStore[target];
+    delete db.impSourceNotes[target];
     saveDb();
     return send(chatId, `🗑️ Subject removed: <b>${esc(target)}</b>`);
   }
 
-  // LIST PYQ SUBJECTS
   if (cmd === "/listsubjects") {
-    return send(
-      chatId,
-      db.pyqSubjects.length
-        ? db.pyqSubjects.map((s, i) => `${i + 1}. ${esc(s)}`).join("\n")
-        : "Koi subject nahi hai."
-    );
+    return send(chatId, db.pyqSubjects.map((s, i) => `${i + 1}. ${esc(s)}`).join("\n") || "No subjects.");
   }
 
-  // ADD CATEGORY BUTTON
+  // ITEMS & FILES
   if (cmd === "/addbutton") {
     const [category, title] = parsePipe(arg);
     if (!categoryOf(category) || !title) return send(chatId, "Use: /addbutton notes|Physics");
     const item = addItem({ category, title, type: "folder" });
-    return send(chatId, `✅ Button added: <b>${esc(title)}</b>\nID: <code>${item.id}</code>`);
+    return send(chatId, `✅ Added: <b>${esc(title)}</b> (<code>${item.id}</code>)`);
   }
 
-  // ADD SUB BUTTON
   if (cmd === "/addsub") {
     const [parentId, title] = parsePipe(arg);
     const parent = getItem(parentId);
     if (!parent || parent.type !== "folder" || !title) return send(chatId, "Use: /addsub ITEM_ID|Chapter 1");
     const item = addItem({ category: parent.category, parentId, title, type: "folder" });
-    return send(chatId, `✅ Sub-button added.\nID: <code>${item.id}</code>`);
+    return send(chatId, `✅ Sub-added (<code>${item.id}</code>)`);
   }
 
-  // ADD LINK / VIDEO / PYQ LINK
   if (cmd === "/addlink" || cmd === "/addvideo" || cmd === "/addpyq") {
     const [category, title, url] = parsePipe(arg);
     if (!categoryOf(category) || !title || !/^https?:\/\//i.test(url || "")) {
-      return send(chatId, `Use: ${cmd} notes|Title|[https://example.com](https://example.com)`);
+      return send(chatId, `Use: ${cmd} notes|Title|https://example.com`);
     }
-    const item = addItem({
-      category,
-      title,
-      type: cmd === "/addvideo" ? "video" : "link",
-      url
-    });
-    return send(chatId, `✅ Link added.\nID: <code>${item.id}</code>`);
+    const item = addItem({ category, title, type: cmd === "/addvideo" ? "video" : "link", url });
+    return send(chatId, `✅ Link added (<code>${item.id}</code>)`);
   }
 
-  // ADD ORIGINAL PDF / PHOTO
   if (cmd === "/addfile") {
     const [category, title] = parsePipe(arg);
     if (!categoryOf(category) || !title) {
@@ -924,7 +1007,7 @@ async function handleAdminMessage(msg, chatId, text) {
     const doc = replied?.document;
     const photo = replied?.photo?.[replied.photo.length - 1];
     if (!doc && !photo) return send(chatId, "Pehle PDF ya photo par reply karke /addfile notes|Title bhejo.");
-    if (doc && doc.mime_type !== "application/pdf") return send(chatId, "Sirf PDF document ya photo upload karo.");
+    if (doc && doc.mime_type !== "application/pdf") return send(chatId, "Sirf PDF ya photo upload karo.");
 
     const item = addItem({
       category,
@@ -933,26 +1016,19 @@ async function handleAdminMessage(msg, chatId, text) {
       fileId: doc?.file_id || photo.file_id,
       fileName: doc?.file_name || "photo.jpg"
     });
-    return send(chatId, `✅ Material saved.\nID: <code>${item.id}</code>`);
+    return send(chatId, `✅ Saved (<code>${item.id}</code>)`);
   }
 
-  // LIST / DELETE / RENAME ITEMS
   if (cmd === "/listitems") {
-    const category = categoryOf(arg);
-    if (!category) return send(chatId, "Use: /listitems notes");
-    const items = db.items.filter(x => x.category === category);
-    return send(
-      chatId,
-      items.length
-        ? items.map(x => `${x.type} | ${esc(x.title)} | <code>${x.id}</code>`).join("\n")
-        : "No items."
-    );
+    const cat = categoryOf(arg);
+    if (!cat) return send(chatId, "Use: /listitems notes");
+    const list = db.items.filter(x => x.category === cat);
+    return send(chatId, list.length ? list.map(x => `${x.type} | ${esc(x.title)} | <code>${x.id}</code>`).join("\n") : "No items.");
   }
 
   if (cmd === "/deleteitem") {
-    const id = arg.trim();
-    if (!getItem(id)) return send(chatId, "Item ID nahi mila.");
-    const remove = new Set([id]);
+    if (!getItem(arg.trim())) return send(chatId, "Item nahi mila.");
+    const remove = new Set([arg.trim()]);
     let changed = true;
     while (changed) {
       changed = false;
@@ -965,99 +1041,89 @@ async function handleAdminMessage(msg, chatId, text) {
     }
     db.items = db.items.filter(x => !remove.has(x.id));
     saveDb();
-    return send(chatId, "🗑️ Item aur uske sub-items delete ho gaye.");
+    return send(chatId, "🗑️ Deleted.");
   }
 
   if (cmd === "/renameitem") {
     const [id, title] = parsePipe(arg);
     const item = getItem(id);
-    if (!item || !title) return send(chatId, "Use: /renameitem ITEM_ID|New title");
+    if (!item || !title) return send(chatId, "Use: /renameitem ID|New Title");
     item.title = title;
     saveDb();
-    return send(chatId, "✅ Name updated.");
+    return send(chatId, "✅ Renamed.");
   }
 
-  // GENERATE FULL (120Q) OR UNIT (50Q) MOCK TEST
+  // MOCK TESTS & GEMINI
   if (cmd === "/genmock") {
     const [modeRaw, title, topic] = parsePipe(arg);
     const mode = ["full", "unit"].includes((modeRaw || "").toLowerCase()) ? modeRaw.toLowerCase() : "unit";
-    if (!title || !topic) return send(chatId, "Use: /genmock full|Full Test|Topic");
+    if (!title || !topic) return send(chatId, "Use: /genmock full|Title|Topic");
     try {
       const t = await generateMockSet(mode, title, topic);
-      return send(chatId, `✅ Mock created: <b>${esc(t.title)}</b> (${t.questions.length} Q, ${t.minutes}m, -1/3)`);
+      return send(chatId, `✅ Created: <b>${esc(t.title)}</b> (${t.questions.length} Q, ${t.minutes}m, -1/3)`);
     } catch (e) {
       return send(chatId, `⚠️ Mock Error: ${esc(e.message)}`);
     }
   }
 
-  // ADD MANUAL TEST & QUESTION
   if (cmd === "/addtest") {
-    const [title, minutesRaw] = parsePipe(arg);
-    const minutes = Math.max(1, Math.min(180, Number(minutesRaw) || 30));
-    if (!title) return send(chatId, "Use: /addtest Test title|30");
+    const [title, minRaw] = parsePipe(arg);
+    const minutes = Math.max(1, Math.min(180, Number(minRaw) || 30));
+    if (!title) return send(chatId, "Use: /addtest Title|30");
     const id = uid();
     db.tests[id] = { id, mode: "unit", title, minutes, questions: [] };
     saveDb();
-    return send(chatId, `✅ Test created.\nTest ID: <code>${id}</code>`);
+    return send(chatId, `✅ Test ID: <code>${id}</code>`);
   }
 
   if (cmd === "/addquestion") {
     const [testId, question, a, b, c, d, correct, explanation = ""] = parsePipe(arg);
     const test = db.tests[testId];
-    const answerKey = (correct || "").toUpperCase();
-    if (!test || !question || !a || !b || !c || !d || !["A", "B", "C", "D"].includes(answerKey)) {
-      return send(chatId, "Use: /addquestion TEST_ID|Question|A|B|C|D|A|Explanation");
+    const ansKey = (correct || "").toUpperCase();
+    if (!test || !question || !a || !b || !c || !d || !["A", "B", "C", "D"].includes(ansKey)) {
+      return send(chatId, "Use: /addquestion TEST_ID|Q|A|B|C|D|A|Exp");
     }
-    test.questions.push({ question, options: [a, b, c, d], correct: answerKey, explanation });
+    test.questions.push({ question, options: [a, b, c, d], correct: ansKey, explanation });
     saveDb();
-    return send(chatId, `✅ Question added. Total: ${test.questions.length}`);
+    return send(chatId, `✅ Added. Total: ${test.questions.length}`);
   }
 
   if (cmd === "/listtests") {
-    return send(
-      chatId,
-      Object.values(db.tests)
-        .map(t => `${esc(t.title)} | ${t.questions.length} Q | <code>${t.id}</code>`)
-        .join("\n") || "No tests."
-    );
+    return send(chatId, Object.values(db.tests).map(t => `${esc(t.title)} | ${t.questions.length} Q | <code>${t.id}</code>`).join("\n") || "No tests.");
   }
+
   if (cmd === "/setgemini") {
     const v = arg.toLowerCase();
     if (!["on", "off"].includes(v)) return send(chatId, "Use: /setgemini on OR /setgemini off");
     db.settings.geminiEnabled = v === "on";
     saveDb();
-    return send(chatId, `Gemini ${v.toUpperCase()} ho gaya.`);
+    return send(chatId, `Gemini ${v.toUpperCase()}.`);
   }
 
   if (cmd === "/setgeminimodel") {
-    if (!/^gemini-[a-z0-9.-]+$/i.test(arg)) {
-      return send(chatId, "Valid model name do, e.g. gemini-2.5-flash");
-    }
+    if (!/^gemini-[a-z0-9.-]+$/i.test(arg)) return send(chatId, "Valid model do, e.g. gemini-2.5-flash");
     db.settings.geminiModel = arg;
     saveDb();
-    return send(chatId, "✅ Gemini model updated.");
+    return send(chatId, "✅ Model updated.");
   }
 
   if (cmd === "/setgeminilimit") {
     const n = Number(arg);
-    if (!Number.isInteger(n) || n < 1 || n > 500) {
-      return send(chatId, "Limit 1 se 500 ke beech rakho.");
-    }
+    if (!Number.isInteger(n) || n < 1 || n > 500) return send(chatId, "1 se 500 ke beech limit rakho.");
     db.settings.dailyAiLimit = n;
     saveDb();
-    return send(chatId, `Daily AI limit ${n} set.`);
+    return send(chatId, `Limit ${n} set.`);
   }
 
   if (cmd === "/geminigenerate") {
     const [topic, countRaw] = parsePipe(arg);
     const count = Math.max(1, Math.min(20, Number(countRaw) || 5));
-    if (!topic) return send(chatId, "Use: /geminigenerate Photosynthesis|5");
+    if (!topic) return send(chatId, "Use: /geminigenerate Topic|5");
     try {
-      const prompt = `Create ${count} educational multiple-choice questions about ${topic}. Return numbered questions, four options A-D, correct answer and short explanation.`;
-      const result = await gemini([{ role: "user", parts: [{ text: prompt }] }]);
-      return replyLong(chatId, result);
+      const resText = await gemini([{ role: "user", parts: [{ text: `Create ${count} MCQs on ${topic} with options A-D, answer and explanation.` }] }]);
+      return replyLong(chatId, resText);
     } catch (e) {
-      return send(chatId, `⚠️ Gemini Error: ${esc(e.message)}`);
+      return send(chatId, `⚠️ Error: ${esc(e.message)}`);
     }
   }
 
@@ -1069,23 +1135,17 @@ async function handleAdminMessage(msg, chatId, text) {
   }
 
   if (cmd === "/broadcast") {
-    if (!arg) return send(chatId, "Use: /broadcast Your message");
+    if (!arg) return send(chatId, "Use: /broadcast Message");
     let ok = 0;
     let failed = 0;
     for (const id of Object.keys(db.users)) {
-      try {
-        await send(id, `📢 <b>STUDY BOT UPDATE</b>\n\n${esc(arg)}`);
-        ok++;
-      } catch (_) {
-        failed++;
-      }
+      try { await send(id, `📢 <b>UPDATE</b>\n\n${esc(arg)}`); ok++; } catch (_) { failed++; }
     }
-    return send(chatId, `Broadcast complete.\nSent: ${ok}\nFailed: ${failed}`);
+    return send(chatId, `Sent: ${ok}\nFailed: ${failed}`);
   }
 
-  return send(chatId, "Unknown admin command. /admin bhejo for command list.");
+  return send(chatId, "Unknown admin command. /admin bhejo.");
 }
-
 async function consumeAiQuota(user) {
   const today = new Date().toISOString().slice(0, 10);
   if (user.aiDay !== today) {
@@ -1093,11 +1153,12 @@ async function consumeAiQuota(user) {
     user.aiCount = 0;
   }
   if (user.aiCount >= db.settings.dailyAiLimit) {
-    throw new Error("Aaj ka AI limit complete ho gaya. Kal dobara try karo.");
+    throw new Error("Aaj ka AI limit complete ho gaya.");
   }
   user.aiCount++;
   saveDb();
 }
+
 async function handleMessage(msg) {
   const chatId = msg.chat.id;
   const from = msg.from;
@@ -1111,10 +1172,6 @@ async function handleMessage(msg) {
     return send(chatId, homeText(user), { reply_markup: menuKeyboard() });
   }
 
-  if (text === "/admin" && isAdmin(from.id)) {
-    return send(chatId, adminHelp());
-  }
-
   if (text.startsWith("/") && isAdmin(from.id)) {
     return handleAdminMessage(msg, chatId, text);
   }
@@ -1122,10 +1179,7 @@ async function handleMessage(msg) {
   if (text === "/ai") {
     db.sessions[userId] = { aiMode: "chat" };
     saveDb();
-    return send(
-      chatId,
-      "🤖 AI Assistant ready. Jo bhi puchhna hai text mein bhejo — turant jawab milega.\nBand karne ke liye <code>/stopai</code> bhejo."
-    );
+    return send(chatId, "🤖 AI Assistant active. Jo bhi puchhna hai bhejo.\nBand karne ke liye <code>/stopai</code> bhejo.");
   }
 
   if (text === "/stopai") {
@@ -1175,8 +1229,8 @@ async function handleMessage(msg) {
     const statusMsg = await send(chatId, "🤖 <i>Turant jawab taiyar ho raha hai...</i>");
     try {
       await consumeAiQuota(user);
-      const response = await gemini([{ role: "user", parts: [{ text }] }], 4096);
-      await editMsg(chatId, statusMsg.message_id, esc(response), {
+      const response = await gemini([{ role: "user", parts: [{ text }] }], 8192);
+      await editMsg(chatId, statusMsg.message_id, esc(response.slice(0, 3950)), {
         reply_markup: {
           inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]]
         }
@@ -1189,7 +1243,10 @@ async function handleMessage(msg) {
 
   if (msg.document || msg.photo) {
     if (isAdmin(from.id)) {
-      return send(chatId, "PDF/photo save karne ke liye us par reply karke /addfile notes|Title bhejo.");
+      return send(
+        chatId,
+        "PDF/photo ke liye:\n• Notes section mein: reply karke <code>/addfile notes|Title</code>\n• Important Questions notes source ke liye: PDF par reply karke <code>/addimpnotes Subject Name</code>"
+      );
     }
     return send(chatId, "File receive hui. Admin se is material ko section mein add karne ko kaho.");
   }
@@ -1232,7 +1289,7 @@ app.post("/webhook", async (req, res) => {
 
       if (data === "pyq_menu") {
         return editMsg(chatId, messageId, "<b>📝 PYQ SUBJECTS</b>\n\nSubject select karo — turant PDF milega:", {
-          reply_markup: pyqSubjectsKeyboard()
+          reply_markup: subjectListKeyboard("pyq_sub")
         });
       }
 
@@ -1240,7 +1297,20 @@ app.post("/webhook", async (req, res) => {
         const idx = Number(data.slice(8));
         const subject = db.pyqSubjects[idx];
         if (!subject) return editMsg(chatId, messageId, "Subject nahi mila.");
-        return deliverSubjectPyqPdf(chatId, messageId, subject);
+        return deliverSubjectPdf("pyq", chatId, messageId, subject);
+      }
+
+      if (data === "imp_menu") {
+        return editMsg(chatId, messageId, "<b>⭐ IMPORTANT QUESTIONS</b>\n\nSubject select karo — admin ki notes PDF se important questions PDF banegi:", {
+          reply_markup: subjectListKeyboard("imp_sub")
+        });
+      }
+
+      if (data.startsWith("imp_sub_")) {
+        const idx = Number(data.slice(8));
+        const subject = db.pyqSubjects[idx];
+        if (!subject) return editMsg(chatId, messageId, "Subject nahi mila.");
+        return deliverSubjectPdf("imp", chatId, messageId, subject);
       }
 
       if (data === "mock_menu") {
@@ -1273,15 +1343,7 @@ app.post("/webhook", async (req, res) => {
         return editMsg(
           chatId,
           messageId,
-          [
-            `╔══════════════════════╗`,
-            `    <b>🤖 GEMINI AI TUTOR</b>`,
-            `╚══════════════════════╝`,
-            ``,
-            `Jo bhi puchhna hai text mein bhejo — turant jawab milega.`,
-            `Band karne ke liye <code>/stopai</code> bhejo.`,
-            `──────────────────────`
-          ].join("\n"),
+          `<b>🤖 AI ASSISTANT</b>\n\nJo bhi puchhna hai text mein bhejo — turant jawab milega.\nBand karne ke liye <code>/stopai</code> bhejo.`,
           { reply_markup: { inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]] } }
         );
       }
@@ -1297,7 +1359,7 @@ app.post("/webhook", async (req, res) => {
       if (data.startsWith("ans_")) {
         const session = db.sessions[userId];
         if (!session || !db.tests[session.testId]) {
-          return editMsg(chatId, messageId, "⚠️ Test session expire ho gaya. Dobara test kholo.", {
+          return editMsg(chatId, messageId, "⚠️ Test session expire ho gaya.", {
             reply_markup: { inline_keyboard: [[{ text: "🏠 Main Menu", callback_data: "home", style: "success" }]] }
           });
         }
