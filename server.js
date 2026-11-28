@@ -263,7 +263,10 @@ function menuKeyboard() {
   return {
     inline_keyboard: [
       [
-        { text: "📒 Notes", callback_data: "cat_notes", style: "primary" },
+        { text: "📒 Notes", callback_data: "cat_notes", style: "primary" }
+       ],
+       [
+        { text: "⭐ Important Questions", callback_data: "imp_menu", style: "success" },
         { text: "📚 Syllabus", callback_data: "cat_syllabus", style: "success" }
       ],
       [
