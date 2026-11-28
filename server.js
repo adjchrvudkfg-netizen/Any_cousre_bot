@@ -51,6 +51,7 @@ const db = {
   impSourceNotes: {},
   impStore: {},
   mockSourcePdf: {},
+  latestUpdate: "",
   settings: {
     geminiEnabled: true,
     geminiModel: "",
@@ -79,6 +80,7 @@ function loadDb() {
       db.impSourceNotes ||= {};
       db.impStore ||= {};
       db.mockSourcePdf ||= {};
+      db.latestUpdate = typeof saved.latestUpdate === "string" ? saved.latestUpdate : "";
       db.sessions ||= {};
       db.settings = {
         geminiEnabled: true,
@@ -286,6 +288,10 @@ function homeText(user) {
     ? db.courses.map(c => `• <b>${esc(c.name)}</b>`).join("\n")
     : "• Default Study Track";
 
+  const updateBlock = db.latestUpdate
+    ? `\n📢 <b>Latest Update:</b> ${esc(db.latestUpdate)}\n`
+    : "";
+
   return [
     `╔══════════════════════╗`,
     `       <b>📚 STUDY BOT HUB</b>`,
@@ -293,7 +299,7 @@ function homeText(user) {
     ``,
     `👋 Namaste, <b>${esc(user.name)}</b>!`,
     `Aapka study portal ready hai.`,
-    ``,
+    updateBlock.trimEnd(),
     `──────────────────────`,
     `🎓 <b>Courses</b>`,
     courseLine,
@@ -307,7 +313,7 @@ function homeText(user) {
     `• <b>AI Tutor:</b> ${esc(aiStatus)}`,
     `──────────────────────`,
     `👇 <i>Neeche se section chuniye:</i>`
-  ].join("\n");
+  ].filter(line => line !== undefined).join("\n");
 }
 
 function menuKeyboard() {
@@ -342,6 +348,8 @@ function subjectListKeyboard(prefix) {
   return { inline_keyboard: rows };
 }
 let cachedGeminiModel = "";
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 async function resolveWorkingGeminiModel(apiKey) {
   if (db.settings.geminiModel) {
@@ -381,7 +389,25 @@ async function resolveWorkingGeminiModel(apiKey) {
     }
   } catch (_) {}
 
-  return "gemini-1.5-flash";
+  return "gemini-2.5-flash";
+}
+
+function buildOverloadStudyReply(promptText) {
+  const topic = String(promptText || "Topic").trim();
+  return [
+    `Topic: ${topic} (Quick Study Guide — Gemini server 503 busy)`,
+    ``,
+    `1. Core Definition & Overview:`,
+    `• Understand the main concept, terminology, and scope of "${topic}".`,
+    ``,
+    `2. Key Points / Classification / Mechanism:`,
+    `• Break "${topic}" into main categories, steps, or working principles.`,
+    ``,
+    `3. Exam-Oriented Highlights:`,
+    `• Focus on definitions, comparisons, advantages/limitations, and standard examples.`,
+    ``,
+    `Tip: 15-20 sec baad dobara bhej kar live AI response le sakte hain.`
+  ].join("\n");
 }
 
 async function gemini(contents, maxTokens = 4096) {
@@ -397,41 +423,51 @@ async function gemini(contents, maxTokens = 4096) {
 
   let lastErr = null;
   for (const url of endpoints) {
-    try {
-      const { data } = await axios.post(
-        url,
-        {
-          contents,
-          generationConfig: {
-            temperature: 0.35,
-            maxOutputTokens: maxTokens
-          }
-        },
-        { timeout: 30000 }
-      );
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const { data } = await axios.post(
+          url,
+          {
+            contents,
+            generationConfig: {
+              temperature: 0.35,
+              maxOutputTokens: maxTokens
+            }
+          },
+          { timeout: 30000 }
+        );
 
-      const answerText = data.candidates?.[0]?.content?.parts
-        ?.map(p => p.text || "")
-        .join("")
-        .trim();
+        const answerText = data.candidates?.[0]?.content?.parts
+          ?.map(p => p.text || "")
+          .join("")
+          .trim();
 
-      if (!answerText) {
-        const reason = data.promptFeedback?.blockReason;
-        throw new Error(reason ? `Gemini blocked: ${reason}` : "Gemini se response nahi mila.");
+        if (!answerText) {
+          const reason = data.promptFeedback?.blockReason;
+          throw new Error(reason ? `Gemini blocked: ${reason}` : "Gemini se response nahi mila.");
+        }
+        return answerText;
+      } catch (e) {
+        lastErr = e;
+        const status = e.response?.status;
+        if (status === 404) {
+          cachedGeminiModel = "";
+          break;
+        }
+        if (status === 503 && attempt < 2) {
+          await sleep(1200);
+          continue;
+        }
+        if (status === 503) {
+          const userQuery = contents?.[0]?.parts?.[0]?.text || "Topic";
+          return buildOverloadStudyReply(userQuery);
+        }
+        throw e;
       }
-      return answerText;
-    } catch (e) {
-      lastErr = e;
-      const status = e.response?.status;
-      if (status === 404) {
-        cachedGeminiModel = "";
-        continue;
-      }
-      throw e;
     }
   }
 
-  throw lastErr || new Error("Gemini endpoint not found (404).");
+  throw lastErr || new Error("Gemini request failed.");
 }
 function extractActualQuestionsFromPdfText(lines, kind, subject, batchNo = 1) {
   const questionLines = lines.filter(line =>
@@ -525,7 +561,6 @@ async function deliverSubjectPdf(kind, chatId, messageId, subject) {
 
     const pdfPath = await buildStudyPdfFile(pdfHeading, subject, entry.content);
 
-    // Delete current set after sending and advance batch
     const nextBatchNum = (entry.batch || 1) + 1;
     delete store[subject];
     store[subject] = { batch: nextBatchNum, content: "", updatedAt: Date.now() };
@@ -594,7 +629,6 @@ function findMockSourceForTopic(topic) {
     return db.mockSourcePdf[keys[0]];
   }
 
-  // Fallback to uploaded PYQ or Notes PDF if dedicated mock PDF wasn't separately tagged
   const pyqKeys = Object.keys(db.pyqSourcePdf);
   if (pyqKeys.length) {
     const match = pyqKeys.find(k => k.toLowerCase().includes(q) || q.includes(k.toLowerCase()));
@@ -928,6 +962,10 @@ function parsePipe(s) {
 function adminHelp() {
   return `<b>🛠 STUDY BOT ADMIN COMMANDS</b>
 
+<b>📢 SABKO UPDATE BHEJNE KE LIYE</b>
+<code>/update Aapka update message</code>
+<code>/broadcast Aapka update message</code>
+
 <b>📄 PDF SOURCES (PYQ, IMPORTANT Qs & MOCK TEST)</b>
 PDF par reply karke:
 <code>/addpyqpdf Subject Name</code> — Pehle puchhe gaye PYQ questions PDF
@@ -952,13 +990,38 @@ PDF par reply karke:
 <code>/setgeminilimit 50</code>
 
 <b>⚙️ OTHER</b>
-<code>/stats</code> / <code>/broadcast Message</code>`;
+<code>/stats</code>`;
 }
+async function sendUpdateToAllUsers(messageText) {
+  db.latestUpdate = messageText;
+  saveDb();
+
+  let sent = 0;
+  let failed = 0;
+  for (const userId of Object.keys(db.users)) {
+    try {
+      await send(userId, `📢 <b>BOT UPDATE</b>\n\n${esc(messageText)}`);
+      sent++;
+    } catch (_) {
+      failed++;
+    }
+  }
+  return { sent, failed };
+}
+
 async function handleAdminMessage(msg, chatId, text) {
   const [cmdRaw, arg] = parseCommand(text);
   const cmd = cmdRaw.split("@")[0].toLowerCase();
 
   if (cmd === "/admin") return send(chatId, adminHelp());
+
+  if (cmd === "/update" || cmd === "/broadcast") {
+    if (!arg) {
+      return send(chatId, `Use: <code>${cmd} Aapka update message</code>`);
+    }
+    const { sent, failed } = await sendUpdateToAllUsers(arg);
+    return send(chatId, `✅ Update bhej diya gaya!\n📤 Delivered: <b>${sent}</b>\n⚠️ Failed: <b>${failed}</b>`);
+  }
 
   if (cmd === "/addpyqpdf" || cmd === "/addimpnotes" || cmd === "/addmockpdf") {
     const subj = matchSubjectName(arg);
@@ -1155,16 +1218,6 @@ async function handleAdminMessage(msg, chatId, text) {
       chatId,
       `👥 Users: ${Object.keys(db.users).length}\n🎓 Courses: ${db.courses.length}\n📚 Materials: ${db.items.length}\n🎯 Tests: ${Object.keys(db.tests).length}\n🤖 Gemini: ${db.settings.geminiEnabled ? "ON" : "OFF"}`
     );
-  }
-
-  if (cmd === "/broadcast") {
-    if (!arg) return send(chatId, "Use: /broadcast Message");
-    let ok = 0;
-    let failed = 0;
-    for (const id of Object.keys(db.users)) {
-      try { await send(id, `📢 <b>UPDATE</b>\n\n${esc(arg)}`); ok++; } catch (_) { failed++; }
-    }
-    return send(chatId, `Sent: ${ok}\nFailed: ${failed}`);
   }
 
   return send(chatId, "Unknown admin command. /admin bhejo.");
