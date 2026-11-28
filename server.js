@@ -357,6 +357,14 @@ let cachedGeminiModel = "";
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+const AI_SYSTEM_INSTRUCTION = [
+  "You are an expert academic study assistant for pharmacy, science, programming, and exam preparation.",
+  "Whenever the user asks a question or gives ANY topic, always respond in TWO clear parts:",
+  "1. DETAILED ANSWER: Clear explanation, definition/principle, key types/components/steps, and practical/exam context.",
+  "2. QUICK REVISION NOTES: Concise bullet points, key definitions, important terms/formulas/differences, and direct exam answer points.",
+  "Keep the answer accurate, structured, and easy to read on a mobile screen."
+].join(" ");
+
 function getGeminiModelName() {
   if (db.settings.geminiModel) {
     return String(db.settings.geminiModel).replace(/^models\//i, "").trim();
@@ -367,15 +375,105 @@ function getGeminiModelName() {
   return cachedGeminiModel || "gemini-2.5-flash";
 }
 
-function buildFastStudyReply(promptText) {
-  const topic = String(promptText || "Topic").trim();
+function cleanTopicLabel(rawQuery) {
+  return String(rawQuery || "Study Topic")
+    .replace(/^(what is|what are|explain|define|write short notes on|notes on|tell me about)\s+/i, "")
+    .replace(/^[•\-*\s]+/, "")
+    .replace(/\?+$/, "")
+    .trim() || "Study Topic";
+}
+
+function buildDynamicStudyFallback(rawQuery) {
+  const fullQuestion = String(rawQuery || "").trim();
+  const topic = cleanTopicLabel(fullQuestion);
+  const lower = topic.toLowerCase();
+
+  let domainOverview = `${topic} is a core concept in this subject. Understanding its exact meaning, underlying principle, and real-world or exam application helps answer both short and long questions accurately.`;
+  let componentsList = [
+    `• Main Category / Type 1: Primary form or first stage of ${topic} and its core function.`,
+    `• Main Category / Type 2: Secondary form or next stage and how it differs in behavior/application.`,
+    `• Key Factors / Conditions: Parameters, environment, or reagents/steps that influence ${topic}.`
+  ];
+  let processPoints = [
+    `• Step 1 — Identification & Setup: Recognize the context, requirement, or starting point of ${topic}.`,
+    `• Step 2 — Core Operation / Mechanism: Apply the main rule, reaction, process, or logic involved.`,
+    `• Step 3 — Output & Verification: Check accuracy, result, or exam conclusion.`
+  ];
+  let revisionBullets = [
+    `• Core Idea: State a crisp 1–2 line definition of ${topic} right at the start of your exam answer.`,
+    `• Key Distinction: Highlight how ${topic} differs from closely related concepts or exceptions.`,
+    `• Exam Tip: Use headings, neat points, and an example/diagram where applicable for higher marks.`
+  ];
+
+  if (/\b(titration|volumetric|acid|base|indicator|normality|molarity|buffer|ph)\b/i.test(lower)) {
+    domainOverview = `${topic} deals with quantitative measurement, chemical/solution balance, or reaction stoichiometry used in analytical and pharmaceutical work.`;
+    componentsList = [
+      `• Titrant & Analyte: Known standard solution vs. substance being estimated.`,
+      `• Equivalence vs. End Point: Stoichiometric completion vs. observable indicator/instrument change.`,
+      `• Concentration & Medium: Molarity/normality, solvent choice, and temperature control.`
+    ];
+    processPoints = [
+      `• Prepare standard solution and accurately measure the sample aliquot.`,
+      `• Add suitable indicator or monitor response while adding titrant gradually near end point.`,
+      `• Record volume, apply formula, and repeat concordant readings for accuracy.`
+    ];
+    revisionBullets = [
+      `• Formula Focus: Keep normality/molarity relations and dilution/titration steps clear.`,
+      `• End Point Rule: Indicator color change should be sharp and close to equivalence point.`,
+      `• Error Sources: Watch out for meniscus reading, over-titration, and blank errors.`
+    ];
+  } else if (/\b(drug|pharma|tablet|capsule|emulsion|suspension|formulation|excipient|absorption|metabolism|pharmacognosy|anatomy|physiology|cell)\b/i.test(lower)) {
+    domainOverview = `${topic} is an important pharmaceutical/biological concept covering structure, formulation/physiological role, mechanism, and practical significance.`;
+    componentsList = [
+      `• Active / Functional Element: Main substance, structure, or biological unit driving ${topic}.`,
+      `• Supporting / Regulatory Factors: Excipients, carriers, pathways, or physiological controls affecting ${topic}.`,
+      `• Classification / Variants: Major types or routes relevant to ${topic}.`
+    ];
+    processPoints = [
+      `• Initiation / Input: How ${topic} begins (administration, stimulus, or formulation step).`,
+      `• Action / Pathway: Key mechanism, interaction, or stability/release behavior.`,
+      `• Outcome / Evaluation: Therapeutic effect, physiological response, or quality parameter.`
+    ];
+    revisionBullets = [
+      `• High-Yield Points: Memorize exact definitions, classifications, advantages/limitations, and examples.`,
+      `• Comparison Points: Keep differences between types/routes/forms ready for 2–5 mark questions.`,
+      `• Practical Link: Connect ${topic} with stability, safety, bioavailability, or normal function.`
+    ];
+  } else if (/\b(python|code|loop|function|list|dict|array|class|oop|sql|algorithm|variable)\b/i.test(lower)) {
+    domainOverview = `${topic} is a fundamental programming/computing concept used to structure logic, process data cleanly, and solve problems efficiently.`;
+    componentsList = [
+      `• Syntax & Structure: How ${topic} is written, declared, or organized in code.`,
+      `• Data & Control Flow: Inputs, conditions, iterations, or return values involved in ${topic}.`,
+      `• Edge Cases & Scope: Variable scope, data types, and boundary conditions.`
+    ];
+    processPoints = [
+      `• Define input data or initial state clearly.`,
+      `• Execute ${topic} logic step-by-step according to language rules.`,
+      `• Return or display the output and handle invalid/edge cases.`
+    ];
+    revisionBullets = [
+      `• Syntax Check: Pay attention to indentation, colons, brackets, and data types.`,
+      `• Trace Dry Run: Trace values line-by-line on a small example to predict output.`,
+      `• Best Practice: Keep logic modular, readable, and free of infinite loops or unhandled errors.`
+    ];
+  }
+
   return [
-    `📚 ${topic} — Quick Study Notes`,
+    `================ DETAILED ANSWER ================`,
+    `📌 Question / Topic: ${fullQuestion || topic}`,
     ``,
-    `• Definition & Concept: Core meaning, source, and key features of ${topic}.`,
-    `• Classification / Types: Main categories or groups with examples.`,
-    `• Mechanism / Process: Step-by-step working or standard procedure.`,
-    `• Exam Points: Important terms, differences, and applications for quick revision.`
+    `1. Overview & Definition:`,
+    domainOverview,
+    ``,
+    `2. Key Types / Components:`,
+    ...componentsList,
+    ``,
+    `3. Working / Process / Key Points:`,
+    ...processPoints,
+    ``,
+    `============= QUICK REVISION NOTES =============`,
+    `⚡ Fast Recap — ${topic}:`,
+    ...revisionBullets
   ].join("\n");
 }
 
@@ -389,6 +487,19 @@ async function gemini(contents, maxTokens = 2048) {
     ? ["gemini-2.0-flash", "gemini-2.5-flash"]
     : [primary, "gemini-2.0-flash"];
 
+  const formattedContents = Array.isArray(contents)
+    ? contents.map(c => ({
+        role: c.role || "user",
+        parts: Array.isArray(c.parts)
+          ? c.parts.map(p => ({
+              text: c.role === "user"
+                ? `${AI_SYSTEM_INSTRUCTION}\n\nUser Query:\n${p.text || ""}`
+                : (p.text || "")
+            }))
+          : []
+      }))
+    : [{ role: "user", parts: [{ text: `${AI_SYSTEM_INSTRUCTION}\n\n${String(contents)}` }] }];
+
   for (const modelName of candidates) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -396,13 +507,13 @@ async function gemini(contents, maxTokens = 2048) {
         const { data } = await axios.post(
           url,
           {
-            contents,
+            contents: formattedContents,
             generationConfig: {
-              temperature: 0.35,
+              temperature: 0.4,
               maxOutputTokens: maxTokens
             }
           },
-          { timeout: 12000 }
+          { timeout: 14000 }
         );
 
         const answerText = data.candidates?.[0]?.content?.parts
@@ -425,8 +536,8 @@ async function gemini(contents, maxTokens = 2048) {
     }
   }
 
-  const userQuery = contents?.[0]?.parts?.[0]?.text || "Topic";
-  return buildFastStudyReply(userQuery);
+  const userQuery = contents?.[0]?.parts?.[0]?.text || "Study Topic";
+  return buildDynamicStudyFallback(userQuery);
 }
 function extractActualQuestionsFromPdfText(lines, kind, subject, batchNo = 1) {
   const questionLines = lines.filter(line =>
@@ -1261,7 +1372,7 @@ async function handleMessage(msg) {
   }
 
   if (session?.aiMode === "chat" && text) {
-    const statusMsg = await send(chatId, "🤖 <i>Turant jawab taiyar ho raha hai...</i>");
+    const statusMsg = await send(chatId, "🤖 <i>Detailed answer & quick revision notes taiyar ho rahe hain...</i>");
     try {
       await consumeAiQuota(user);
       const response = await gemini([{ role: "user", parts: [{ text }] }], 2048);
