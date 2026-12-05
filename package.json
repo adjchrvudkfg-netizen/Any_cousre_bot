@@ -1,18 +1,19 @@
 {
-  "name": "dogesh-ai-video-bot",
+  "name": "study-bot",
   "version": "1.0.0",
-  "description": "Admin controlled AI animal video generator",
-  "main": "server.js",
+  "description": "Telegram study bot for notes, syllabus, PYQ, mock tests, and updates",
+  "main": "index.js",
   "scripts": {
-    "start": "node server.js"
-  },
-  "engines": {
-    "node": ">=20"
+    "start": "node index.js"
   },
   "dependencies": {
     "axios": "^1.7.9",
-    "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "node-telegram-bot-api": "^0.66.0"
+    "form-data": "^4.0.1",
+    "pdf-parse": "^1.1.1",
+    "pdfkit": "^0.15.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
   }
 }
